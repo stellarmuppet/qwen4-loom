@@ -1,0 +1,48 @@
+// DFlash2 Q8 tiled linear projection check. Run with
+// dflash.linear.q8=true.
+
+kernel.decl @dflash_linear(%active: index, %outputs: index) launch(%capacity: index, %inputs_arg: index, %outputs_arg: index, %packed: i1, %epoch: buffer, %origin: offset, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.def @setup_q8_weight() {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 1024 : index
+  kernel.launch.config workgroups(%threads, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%weight: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32768 = index.constant 32768 : index
+  %c1024 = index.constant 1024 : index
+  %threads = index.constant 1024 : index
+  %thread = kernel.workgroup.id<x> : index
+  %codes = buffer.view %weight[%origin] : buffer -> view<32768xi8>
+  %one_i8 = scalar.constant 1 : i8
+  scf.for %i = [%thread to %c32768 step %threads] {
+    view.store %one_i8, %codes[%i] : i8, view<32768xi8>
+  }
+  %scale_origin = index.constant 32768 : offset
+  %scales = buffer.view %weight[%scale_origin] : buffer -> view<1024xf16>
+  %one_half = scalar.constant 1.0 : f16
+  scf.for %i = [%thread to %c1024 step %threads] {
+    view.store %one_half, %scales[%i] : f16, view<1024xf16>
+  }
+  kernel.return
+}
+
+check.case public @dflash_linear_q8 {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %input = check.generate.fill value(1.0) : tensor<1x256xf32>
+  %weight = check.generate.fill value(0) : tensor<34816xi8>
+  %output = check.generate.fill value(-1.0) : tensor<1x128xf32>
+  kernel.launch @setup_q8_weight(%weight) : (tensor<34816xi8>)
+  %active = check.literal value(1) : index
+  %outs = check.literal value(128) : index
+  %capacity = check.literal value(1) : index
+  %inputs = check.literal value(256) : index
+  %packed = check.literal value(0) : i1
+  %origin = check.literal value(0) : offset
+  kernel.launch @dflash_linear[%active, %outs](%capacity, %inputs, %outs, %packed, %epoch, %origin, %input, %weight, %output) : [index, index](index, index, index, i1, tensor<3xi32>, offset, tensor<1x256xf32>, tensor<34816xi8>, tensor<1x128xf32>)
+  %expected = check.generate.fill value(256.0) : tensor<1x128xf32>
+  check.expect.bitwise actual(%output) expected(%expected) : tensor<1x128xf32>
+  check.return
+}

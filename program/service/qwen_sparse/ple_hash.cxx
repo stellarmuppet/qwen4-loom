@@ -269,3 +269,45 @@ void flash_next_ple_publish_history_commit(Offset history_origin, Bytes span,
   qwen4_ple_publish_history_body(capacity, verification, mixed_inputs,
                                  history_origin, span, origins, tokens, arena);
 }
+
+[[loom::symbol("qwen4_ple_publish_history_commit_at")]]
+void qwen4_ple_publish_history_commit_at(Offset history_origin, Bytes span,
+                                         Bytes origins, Bytes capture,
+                                         Offset ids_origin, Bytes arena) {
+  Index capacity = flash_next_token_count;
+  Index first_span = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index span_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index span_count = read_epoch_span_count(span);
+  Index last_capacity = capacity - Index{1};
+  auto capture_i32 = loom::buffer::cast<const int>(capture);
+  auto tokens = loom::buffer::view<loom::type::dynamic>(
+      capture_i32, ids_origin, loom::type::indices{capacity});
+  for (Index slot = first_span; slot < span_count; slot = slot + span_stride) {
+    loom::assume(loom::predicate::range(slot, 0, span_count));
+    SpanState state =
+        load_span_state(span, origins, slot, history_origin, capacity);
+    Index begin = state.begin;
+    Index end = state.end;
+    bool fresh = state.fresh;
+    Offset reader = state.reader;
+    Offset writer = state.writer;
+    Index c1{1};
+    auto arena_i32 = loom::buffer::cast<int>(arena);
+    auto previous = loom::buffer::view<2>(arena_i32, reader, {});
+    auto output = loom::buffer::view<2>(arena_i32, writer, {});
+    Index last = end - c1;
+    bool has_two = loom::index::ugt(last, begin);
+    loom::assume(loom::predicate::range(last, 0, last_capacity));
+    int newest = loom::view::load(tokens, last);
+    int older;
+    if (has_two) {
+      older = loom::view::load(tokens, last - c1);
+    } else if (fresh) {
+      older = flash_next_ple_eos;
+    } else {
+      older = loom::view::load(previous, c1);
+    }
+    loom::view::store(older, output, Index{0});
+    loom::view::store(newest, output, Index{1});
+  }
+}

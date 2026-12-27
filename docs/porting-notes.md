@@ -1,8 +1,9 @@
 # Qwen4-35B-A3B (native FP8 + expert caching) porting notes
 
-Status: **core port implemented and validated (2026-12-27, `sw-3g9.1`–`.5`)**.
-This file is the canonical numerical contract, kernel design, validation
-record, and remaining limits for the C++/loomcxx port. Evidence below cites:
+Status: **core port, optimization pass, and DFlash2 speculative decoding
+implemented and validated (2026-12-27, `sw-3g9.1`–`.7`, `.6`)**. This file is
+the canonical numerical contract, kernel design, validation record, and
+remaining limits for the C++/loomcxx port. Evidence below cites:
 
 - the archived checkpoints under `/archive/checkpoints/huggingface/...` (SHA-256
   verified against the preview `model.json.lock`);
@@ -128,8 +129,11 @@ From `bf16_config.json` `text_config` and `modeling_qwen4_moe.py`:
   (128 per head), `ngram_vocab_size_base=10,000,000`,
   `make_ngram_vocab_size_divisible_by=512`, `split_ngram_parts=128`,
   `ple_conv_kernel_size=4`, dilation `ngram_size=3`.
-- **MTP/draft**: 1 layer (`mtp.*`, `mtp.hybrid: true`, full-attention layer) +
-  DFlash2 sidecar; deferred follow-up (`sw-3g9.6`). Vision encoder
+- **MTP/draft**: the checkpoint has 1 MTP layer (`mtp.*`, `mtp.hybrid: true`,
+  full-attention layer); DFlash2 uses the separate 5-layer BF16 draft sidecar
+  (`@draft`, 790 MB, hidden 2048, 16 query / 2 KV heads, mask id 248077,
+  feature taps from the target every 4th hidden stream). DFlash2 speculative
+  decoding is implemented (`sw-3g9.6`); the vision encoder
   (`model.visual.*`, 27 blocks, hidden 1152) is deferred.
 - **Context**: native `max_position_embeddings=1,048,576`; preview presets pin
   `8,192` (default) and `200,000` (long-context).
@@ -448,11 +452,13 @@ no `.loom` programs as source of record; `weights.loom` remains Loom IR for the
 weight-policy loader as in qwen3-coder-next). See `sw-3g9.2`–`.5`.
 
 - `model.json`: card with origins `@checkpoint` (BF16 PLE subset + tokenizer),
-  `@fp8` (model shards), optional `@draft` (deferred), services `chat`
-  (`text` v2 + `sampling`), variants `fp8-paged` (and long-context preset),
-  presets `paged-chat` (rows 8, ctx 8192, prefill 384, max_tokens 2048,
-  max_sessions 8) and `paged-chat-longctx` (rows 2, ctx 200000, prefill 8192,
-  max_tokens 200000, max_sessions 2). Default variant config:
+  `@fp8` (model shards), optional `@draft` (DFlash2 sidecar; implemented in
+  `sw-3g9.6`), services `chat` (`text` v2 + `sampling`), variants `fp8-paged`
+  (and long-context preset) and `fp8-paged-dflash2`, presets `paged-chat`
+  (rows 8, ctx 8192, prefill 384, max_tokens 2048, max_sessions 8),
+  `paged-chat-longctx` (rows 2, ctx 200000, prefill 8192, max_tokens 200000,
+  max_sessions 2), and `fp8-paged-dflash2` (rows 8, ctx 8192, prefill 384,
+  `draft_depth=7`, max_tokens 2048). Default variant config:
   `qwen4.experts.host_layers = 40`, `qwen4.experts.retained = 200` (same as
   preview; validate pool fit on 48 GiB GPU 1 + 128 GiB host, adjust with
   measurements if needed).
@@ -500,7 +506,8 @@ weight-policy loader as in qwen3-coder-next). See `sw-3g9.2`–`.5`.
     epoch/publication, cancellation, sampling, PLE/hyperconnection/QSA state
     layout (row tables, page maps, QSA KV pool, GDN state, PLE history/cache).
   - `program/model/weights.loom`: parameter policy loader (kept as Loom IR per
-    guide; native recipe only — no GGUF or DFlash paths in the core port).
+    guide; native recipe only — DFlash2 draft parameters are handled in
+    `program/model/draft.cxx` and `program/service/qwen_sparse/dflash.cxx`).
 - `test/`: `loom/*.loom` check.case kernel tests, `run_loom_unit.py`,
   `smoke_chat.py`, `prefill_boundary.py`, fixtures under `test/fixtures/`,
   oracle harness under `tools/`.
@@ -548,9 +555,10 @@ weight-policy loader as in qwen3-coder-next). See `sw-3g9.2`–`.5`.
   fixture pins the preview/Loom Philox exponential-race algorithm, and the
   contract documents that seeded draws are device-stable by `(seed, position,
   token id)`.
-- `mtp`/DFlash2 (`sw-3g9.6`), optimization (`sw-3g9.7`), media-hub integration
-  (`sw-3g9.8`), and vision projector are out of core scope and not bonded by
-  the v0 card.
+- Optimization (`sw-3g9.7`) and DFlash2 speculative decode (`sw-3g9.6`) are
+  implemented and recorded in the validation record below. Media-hub
+  integration (`sw-3g9.8`) and the vision projector remain out of core scope
+  and are not bonded by the v0 card.
 - Loom fork API gaps: none identified for the core port yet; preview uses
   `prepare.host_parameter`, `source_scope`, `experimental.hal.file.read_indirect`
   which exist in the fork baseline. Record exact errors and ask the lead rather
@@ -808,8 +816,8 @@ unchanged. CPU work used `--device=task` (`x86:avx2`).
   but the preview's explicit WMMA fragment specializations (`linear_bf16_tile128`,
   `linear_expert_matrix64_split`, and QSA `vector.mma` tile paths) were not
   translated instruction-for-instruction; the equivalent BF16-cohort/FP8-route4
-  and lane-vector paths are used instead. DFlash2/MTP speculative decode
-  remains deferred to `sw-3g9.6`.
+  and lane-vector paths are used instead. DFlash2 speculative decode was
+  implemented subsequently in `sw-3g9.6` (see the dated record below).
 - **Parity validation after fixes:**
   - `PYTHONPATH=/home/stella/media-hub-ws/scratch/qwen4-ref/pylibs
     /home/stella/media-hub-ws/.venv/bin/python tools/check_forward_oracle.py
@@ -847,7 +855,124 @@ unchanged. CPU work used `--device=task` (`x86:avx2`).
     prefill is ~1321× faster and plain decode ~187× faster; cold first-prompt
     is ~261× faster. The plain decode is bounded by dense/lm_head/expert
     weight reads (~5.6 GB/token at measured ~600 GB/s) plus per-token expert
-    cache misses (~400 MB at ~68 GB/s host-bank fill, ~5.7 ms); the preview
-    model card's default `fp8-paged-dflash2` preset specifies `draft_depth=7`,
-    so its 100–200 tok/s decode figure corresponds to the deferred DFlash2
-    speculative path, not this non-draft benchmark.
+    cache misses (~400 MB at ~68 GB/s host-bank fill, ~5.7 ms). The preview
+    model card's default `fp8-paged-dflash2` preset specifies `draft_depth=7`;
+    that speculative path was implemented in `sw-3g9.6` and is measured in the
+    next section.
+
+### 2026-12-27 — DFlash2 speculative decoding (`sw-3g9.6`)
+
+All GPU 1 runs used `tools/gpu-lock run --owner qwen4-port --bead sw-3g9.6
+--mode functional|benchmark -- ...` on `amdgpu://1` only with the 204 W cap
+unchanged; CPU runs used `--device=task` (`x86:avx2`).
+
+- **Implementation (direct C++/loomcxx source of record):**
+  - `program/model/{draft.cxx,config.cxx,head.cxx,model.h}`: DFlash2 draft
+    geometry/config providers, feature/domain/token-id helpers, candidate
+    selector codebooks, draft embedding/vocabulary integration, and
+    `@draft` parameter binding (`draft.safetensors` → `@draft/model.safetensors`,
+    81 BF16 tensors, 790,326,352 B; 5 layers × hidden 2048, 16 query / 2 KV
+    heads, mask id 248077, candidate-selector codebooks 248,320×256, fc
+    `[2048,10240]` over 5 hidden taps).
+  - `program/service/qwen_sparse/dflash.cxx` + `dflash_features.loom`: draft
+    feature tap, embedding, RMSNorm, linear projections (BF16 checkpoint panel
+    permutation preserved; optional runtime-Q8 panel path enabled by the card),
+    SwiGLU, two-pass causal attention with private block K/V cache,
+    convolution, confidence-gated candidate selection, proposal top-k/merge,
+    and draft vocabulary rows.
+  - `program/service/qwen_sparse/verify.cxx`, `accept.cxx`, `prepare.cxx`,
+    `capture.cxx`, `ple_hash.cxx`, `qsa_indexer.cxx`, `motif/attention/qsa/
+    qsa.h`: target-authoritative verification over target capture/replay,
+    greedy speculative acceptance and continuation, compact/non-compact replay
+    publication, and retained-state commit for GDN, QSA (coordinates/tail) and
+    PLE history. Target weights remain native E4M3FN 128×128 + F32 scales;
+    no requantization/repack. Draft weights remain the BF16 sidecar (Q8 is a
+    runtime draft panel representation only).
+  - `model.json`: added `@draft` origin, variant/preset
+    `fp8-paged-dflash2` (rows 8, ctx 8192, prefill 384, `draft_depth=7`,
+    `dflash.linear.q8=true`, `dflash.confidence_percent=16`,
+    `qwen4.draft.leading_tokens=65536`), preserving `paged-chat` with
+    `draft_depth=0`.
+- **Correctness fixes during integration:**
+  - `dflash_attention` reads/writes the private `block_cache` K/V region rather
+    than target `context` storage.
+  - `dflash_linear` vectorized kernel reduces across subgroup lanes
+    (`qwen4_reduce_sum`) so BF16/Q8 outputs are complete rather than 1/lane
+    partials.
+  - `verify.cxx` QSA commit proxy calls pass the correct coordinate buffer
+    arguments (`inputs, replay`) and launch 32-lane workgroups so all 128
+    channels are committed; unrolled verify loops use literal step `1`.
+  - Added/fixed QSA and PLE commit-at helpers
+    (`qsa_publish_tail_commit_at`, `qsa_publish_coordinates_commit_at`,
+    `qwen4_ple_publish_history_commit_at`,
+    `flash_next_commit_ple_history_apply`) and lane-local publish-tail copy in
+    `qsa_indexer.cxx`.
+- **Draft-kernel optimization:** vectorized lane/subgroup implementations for
+  `dflash_linear` (~177.6 ms → 4.10 ms over 114 calls), `dflash_norm`
+  (~7.5 ms → 0.11 ms), `dflash_swiglu` (~2.0 ms → 0.10 ms),
+  `qwen38_dflash_convolve` (~5.6 ms → 0.08 ms),
+  `qwen38_dflash_attention` (~15.1 ms → 0.30 ms), and
+  `qwen38_dflash_select` (~5.5 ms → 0.07 ms; scalar CPU fallback retained).
+  Total draft path is ~10 ms per request in the dispatch profile
+  (`scratch/dflash3_profile.txt`); remaining profile time is dominated by
+  target expert-cache fill (`qwen4_cache_fill_local` 367.3 ms / 57.5%) and
+  coefficient widening (`qwen4_widen_coefficients` 125.8 ms / 19.7%).
+- **New unit coverage:** `test/loom/dflash_kernels_test.loom` (4 cases:
+  draft linear BF16/Q8, norm, SwiGLU), `test/loom/dflash_q8_test.loom` (1
+  case), `test/loom/accept_spans_test.loom` (4 cases: speculative prefix,
+  EOS truncation, compact replay begin, known-span accounting), and
+  `test/run_loom_unit.py` per-test config support.
+  - CPU `--device=task` (`x86:avx2`): 15 files / 53 cases passed.
+  - GPU 1 `--device=amdgpu://1`: 15 files / 56 cases passed.
+  - GPU 1 access sanitizer (`--sanitizer=access`): 15 files / 56/56 passed.
+  - DFlash2 card compile/registration (`registration=ready`, error `None`):
+    compilation `commands=8 kernels=96 reused_kernels=44 entries=140
+    warnings=0 errors=0`; parameters `phase=ready backing=elastic
+    host_bytes=33,237,237,760 reserved_bytes=5,218,230,272` (non-draft
+    `paged-chat`: reserved `4,679,073,792`).
+  - Offline fetch plan (`loom-fetch model.json --dry-run --no-lock --offline
+    --preset=fp8-paged-dflash2 --origin=checkpoint=<bf16 arch>
+    --origin=fp8=<fp8 arch> --origin=draft=<draft arch>`): exit 0, all 23 FP8
+    shards + 11 BF16 PLE shards + `draft.safetensors` + tokenizer resolved.
+- **Greedy parity:** six prompts (`math`, `count64`, `haiku`, `primes`,
+  `reason_low`, `multiturn`) on one server run per model, same greedy
+  `temperature=0` requests. Our `fp8-paged-dflash2` output, reasoning content,
+  finish reason, and usage matched the archived preview `fp8-paged-dflash2`
+  reference on all six; `draft_n`/accepted were identical on four prompts and
+  differed by a few proposals on `haiku` (ours 42/8 vs preview 45/8) and
+  `reason_low` (ours 43/16 vs preview 42/16) with identical accepted counts
+  and outputs. The non-draft `paged-chat` baseline matched five of six
+  (`haiku` differed: baseline `"frozen, then let go."` vs preview/ours
+  `"frozen, waiting, still."`); the baseline itself changes with
+  prefill/context capacity, indicating numerical sensitivity on that prompt
+  rather than a DFlash2 state/commit divergence. Preview reference runs used a
+  copied checkout (`scratch/preview_copy`) with symlinked weights and only the
+  copy's `.loom` `nothrow` syntax patched; original `~/workspace` files were
+  untouched.
+- **Final GPU 1 benchmark (`--mode=benchmark`, 204 W cap, single card,
+  `scratch/bench_dflash_final.out` / `.tmp/bench_final.log`, one server per
+  preset, greedy):**
+  - `fp8-paged-dflash2`, `What is 2+2? Answer with one digit.`,
+    `max_tokens=4` (cold first prompt): `"4"`, 35 prompt tokens,
+    `prompt_ms=401.32` = `87.21 tok/s`; `predicted_ms=67.14` for 2 tokens
+    (`14.89 tok/s`); `draft_n=5`, accepted `0`.
+  - `fp8-paged-dflash2`, `Count from 1 to 20, separated by spaces.`,
+    `max_tokens=32` (first count request): `"1 2 ... 14"`, 36 prompt tokens,
+    `prompt_ms=142.47` = `252.69 tok/s`; `predicted_ms=244.81` =
+    `126.63 tok/s`; `draft_n=28`, accepted `27`.
+  - Same count request repeated (warm expert cache): `prompt_ms=81.05` =
+    `444.18 tok/s`; 32 tokens in `predicted_ms=206.69` = `149.98 tok/s`;
+    `draft_n=28`, accepted `27`; output identical.
+  - `fp8-paged-dflash2`, `Hi`, `max_tokens=1`: `"Hey"`, `prompt_ms=70.58` =
+    `340.03 tok/s`, `predicted_ms=0`.
+  - `paged-chat` same warm count request: `prompt_ms=66.50` = `541.35 tok/s`;
+    32 tokens in `predicted_ms=428.69` = `72.31 tok/s`. Same first count
+    request: `prompt_ms=136.35` = `264.02 tok/s`, `predicted_ms=470.21` =
+    `65.93 tok/s`. Warm decode speedup is ~2.07× (`72.31` → `149.98 tok/s`);
+    prompt processing is slightly lower on the draft preset due to draft/capture
+    work.
+- **Limits:** validation covers greedy requests across the six-prompt set and
+  unit/access-sanitizer checks; seeded speculative sampling and full-model
+  `test/smoke_chat.py` / `test/prefill_boundary.py` were not run end-to-end on
+  real weights. The archived preview reference was exercised through a copied
+  checkout to avoid editing `~/workspace`.

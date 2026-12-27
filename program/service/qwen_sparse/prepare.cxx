@@ -602,35 +602,110 @@ static PleStageHandles declare_ple_stages(long long tokens, long long spans,
   loom::view::store(ordinary.short_prefix, provider, Index{7});
 }
 
+static void configure_draft_stage(int stage, long long verification,
+                                  long long span_capacity, long long context,
+                                  long long pool) {
+  auto verification_key =
+      loom::buffer::root(loom::buffer::constant("runner.qwen38.verification_width"));
+  auto spans_key =
+      loom::buffer::root(loom::buffer::constant("runner.qwen38.span_capacity"));
+  auto context_key =
+      loom::buffer::root(loom::buffer::constant("qwen38.attention.cache_capacity"));
+  auto pool_key =
+      loom::buffer::root(loom::buffer::constant("qwen38.attention.pool_capacity"));
+  config_i64(stage, verification_key, verification);
+  config_i64(stage, spans_key, span_capacity);
+  config_i64(stage, context_key, context);
+  config_i64(stage, pool_key, pool);
+}
+
 static void declare_packed_stages(
     Bytes state, bool mixed_layout, long long tokens, long long spans,
     long long context, long long pool, int model_source, int draft_source,
     bool enabled, long long depth, long long proposal_capacity,
     long long packet_capacity, long long rows) {
-  (void)draft_source;
-  (void)enabled;
-  (void)depth;
-  (void)proposal_capacity;
   ControlContextValue context_value = control_context(state);
   Offset origin = phase_handles_origin(context_value.provider_origin,
                                        mixed_layout);
   auto state_i32 = loom::buffer::cast<int>(state);
   auto stages = loom::buffer::view<6>(state_i32, origin, {});
   long long mixed = mixed_layout ? 1 : 0;
-  // Qwen4 core v0 is target-only (no MTP/DFlash draft stages). The preview
-  // suffix roots run layer 1..end followed by the output head.
-  auto root =
-      loom::buffer::root(loom::buffer::constant("flash_next_ple_suffix"));
-  auto placed = loom::buffer::root(
-      loom::buffer::constant("flash_next_ple_suffix_placed"));
+  auto policy = loom::buffer::root(loom::buffer::constant("weights.loom"));
   Index end = qwen_layers().layers;
-  int target = declare_target_stage(
-      root, placed, end, tokens, spans, context, pool, model_source, 1, 0,
-      packet_capacity, mixed, rows);
-  loom::view::store(target, stages, Index{0});
+  if (!enabled) {
+    auto root =
+        loom::buffer::root(loom::buffer::constant("flash_next_ple_suffix"));
+    auto placed = loom::buffer::root(
+        loom::buffer::constant("flash_next_ple_suffix_placed"));
+    int target = declare_target_stage(
+        root, placed, end, tokens, spans, context, pool, model_source, 1, 0,
+        packet_capacity, mixed, rows);
+    loom::view::store(target, stages, Index{0});
+    int short_stage = declare_short_target(
+        target, root, placed, end, tokens, spans, context, pool, model_source,
+        1, 0, packet_capacity, mixed, rows);
+    loom::view::store(short_stage, stages, Index{5});
+    return;
+  }
+  long long verification = depth + 1;
+  auto verify_root =
+      loom::buffer::root(loom::buffer::constant("flash_next_verify_stream"));
+  auto placed = loom::buffer::root(
+      loom::buffer::constant("flash_next_verify_stream_placed"));
+  int verify = declare_target_stage(
+      verify_root, placed, end, tokens, spans, context, pool, model_source, 2,
+      verification, packet_capacity, mixed, rows);
+  // This model's optional draft sidecar is DFlash2 (uses_dflash == true).
+  auto propose_root =
+      loom::buffer::root(loom::buffer::constant("qwen_sparse_dflash_propose"));
+  long long proposal_rows = proposal_capacity * verification;
+  int proposal = declare_stage(
+      propose_root, proposal_rows, proposal_capacity, context, pool,
+      model_source, draft_source, 2, 1, verification, packet_capacity, mixed,
+      rows);
+  Index packet_index = loom::index::cast(packet_capacity);
+  QwenExpertStorage storage =
+      loom::template_apply<qwen_expert_storage>(packet_index);
+  Index host_first = storage.host_layers;
+  bool placed_embedding = host_first == Index{0};
+  if (placed_embedding) {
+    host_parameter(proposal, 3, 0, model_source, policy);
+  } else {
+    parameter(proposal, 3, 0, model_source, policy);
+  }
+  configure_draft_stage(proposal, verification, proposal_capacity, context,
+                        pool);
+  auto warm_root =
+      loom::buffer::root(loom::buffer::constant("qwen_sparse_dflash_warm"));
+  int warm = declare_stage(
+      warm_root, tokens, spans, context, pool, model_source, draft_source, 2, 0,
+      verification, packet_capacity, mixed, rows);
+  configure_draft_stage(warm, verification, spans, context, pool);
   int short_stage = declare_short_target(
-      target, root, placed, end, tokens, spans, context, pool, model_source, 1,
-      0, packet_capacity, mixed, rows);
+      verify, verify_root, placed, end, tokens, spans, context, pool,
+      model_source, 2, verification, packet_capacity, mixed, rows);
+  auto continue_root =
+      loom::buffer::root(loom::buffer::constant("flash_next_continue"));
+  int continuation = dispatch(continue_root, 0);
+  auto mixed_key =
+      loom::buffer::root(loom::buffer::constant("runner.qwen38.mixed_inputs"));
+  auto packet_key =
+      loom::buffer::root(loom::buffer::constant("qwen38.packet_capacity"));
+  auto feedback_key =
+      loom::buffer::root(loom::buffer::constant("qwen38.feedback_capacity"));
+  auto context_key =
+      loom::buffer::root(loom::buffer::constant("flash_next.context_capacity"));
+  auto epoch_key =
+      loom::buffer::root(loom::buffer::constant("flash_next.epoch_capacity"));
+  config_i64(continuation, mixed_key, mixed);
+  config_i64(continuation, packet_key, packet_capacity);
+  config_i64(continuation, feedback_key, spans);
+  config_i64(continuation, context_key, context);
+  config_i64(continuation, epoch_key, packet_capacity);
+  loom::view::store(proposal, stages, Index{1});
+  loom::view::store(warm, stages, Index{2});
+  loom::view::store(verify, stages, Index{3});
+  loom::view::store(continuation, stages, Index{4});
   loom::view::store(short_stage, stages, Index{5});
 }
 
@@ -710,7 +785,8 @@ PrepareValues text_prepare_v2(long long prefill, long long context,
           qwen4_retained));
   (void)host_layers_u;
   (void)retained_u;
-  bool draft_ok = draft_depth == c0_i32;
+  unsigned int draft_u = static_cast<unsigned int>(draft_depth);
+  bool draft_ok = draft_depth >= c0_i32 && draft_u <= 7u;
   bool has_spans = u_span > c0;
   bool has_pool = u_pool > c0;
   bool context_whole = (u_context % c64) == c0;
@@ -721,29 +797,37 @@ PrepareValues text_prepare_v2(long long prefill, long long context,
   int condition = static_cast<int>(valid);
   auto diagnostic_ptr = loom::buffer::constant(
       "Qwen4-35B-A3B sparse text execution requires pooled packed epochs, "
-      "draft depth zero (DFlash2/MTP deferred), context capacity divisible "
-      "by 64, and 1..32768 prefill tokens.");
+      "DFlash2 draft depth 0..7, context capacity divisible by 64, and "
+      "1..32768 prefill tokens.");
   ConstBytes diagnostic = loom::buffer::root(diagnostic_ptr);
   require(condition, diagnostic);
 
   auto model_scope_ptr = loom::buffer::constant("model");
   ConstBytes model_scope = loom::buffer::root(model_scope_ptr);
   int model_source = source_scope(model_scope);
+  bool enabled = draft_u != 0u;
+  bool dflash = enabled;
+  int draft_source = c0_i32;
+  if (enabled) {
+    auto draft_scope_ptr = loom::buffer::constant("draft");
+    ConstBytes draft_scope = loom::buffer::root(draft_scope_ptr);
+    draft_source = source_scope(draft_scope);
+  }
 
-  unsigned long long verification = c1;
+  unsigned long long depth = static_cast<unsigned long long>(draft_u);
+  unsigned long long verification = depth + c1;
   unsigned long long fitting = u_prefill / verification;
   unsigned long long bounded = fitting < u_span ? fitting : u_span;
   unsigned long long proposal_capacity_u = bounded > c1 ? bounded : c1;
   long long proposal_capacity =
       static_cast<long long>(proposal_capacity_u);
-  bool enabled = false;
-  bool dflash = false;
   Offset provider_bytes{80};
   Bytes state = control_create(packet_capacity, span_budget, context, pool,
                                rows, pins, packed, enabled, dflash,
                                provider_bytes);
   declare_packed_stages(state, false, prefill, span_budget, context, pool,
-                        model_source, c0_i32, enabled, 0, proposal_capacity,
+                        model_source, draft_source, enabled,
+                        static_cast<long long>(depth), proposal_capacity,
                         packet_capacity, rows);
   flash_next_ple_prepare(prefill, span_budget, context, pool, model_source,
                          packet_capacity, false, enabled, state);

@@ -93,6 +93,50 @@ extern const Index qwen38_packet_capacity;
   loom::where(loom::predicate::range(1, 1024))]]
 extern const Index qwen4_rows;
 
+[[loom::config("dflash.linear.q8")]]
+extern const bool dflash_linear_q8;
+
+[[loom::config("dflash.confidence_percent"),
+  loom::where(loom::predicate::range(0, 100))]]
+extern const int dflash_confidence_percent;
+
+[[loom::config("qwen4.draft.leading_tokens"),
+  loom::where(loom::predicate::range(4096, 248044) &&
+              loom::predicate::multiple_of(4))]]
+extern const Index qwen4_draft_leading_tokens;
+
+[[loom::config("runner.qwen38.verification_width"),
+  loom::where(loom::predicate::range(2, 8))]]
+extern const Index runner_qwen38_verification_width;
+
+[[loom::config("runner.qwen38.span_capacity"),
+  loom::where(loom::predicate::range(1, 2147483647))]]
+extern const Index runner_qwen38_span_capacity;
+
+[[loom::config("qwen38.attention.cache_capacity"),
+  loom::where(loom::predicate::range(1, 262144))]]
+extern const Index qwen38_attention_cache_capacity;
+
+[[loom::config("qwen38.attention.pool_capacity"),
+  loom::where(loom::predicate::range(0, 2147483584) &&
+              loom::predicate::multiple_of(64))]]
+extern const Index qwen38_attention_pool_capacity;
+
+[[loom::config("qwen38.feedback_capacity"),
+  loom::where(loom::predicate::range(1, 2147483647))]]
+extern const Index qwen38_feedback_capacity;
+
+[[loom::config("flash_next.epoch_capacity"),
+  loom::where(loom::predicate::range(1, 32768))]]
+extern const Index flash_next_epoch_capacity;
+
+[[loom::config("qwen4.checkpoint"),
+  loom::where(loom::predicate::range(0, 2))]]
+extern const Index qwen4_checkpoint;
+
+[[loom::config("qwen4.activations.q8_1")]]
+extern const bool qwen4_activations_q8_1;
+
 // --- Shared geometry records ---------------------------------------------
 
 inline constexpr long long Qwen4LayersCount = 40;
@@ -209,6 +253,57 @@ struct PleRequestLayout {
   Offset total;
   Offset records;
 };
+
+struct QwenDraftGeometry {
+  Index hidden;
+  Index queries;
+  Index kv_heads;
+  int mask_id;
+  bool causal;
+};
+
+struct QwenDraftFeatures {
+  Index first;
+  Index step;
+  bool mean;
+};
+
+struct QwenDraftDomain {
+  Index columns;
+  Index stride;
+  Index partitions;
+};
+
+struct QwenDraftMatrix {
+  Index k;
+  Index bytes;
+};
+
+// --- Draft config providers ---------------------------------------------
+
+[[loom::pure]]
+LOOM_TEMPLATE_DECL("dflash.geometry") QwenDraftGeometry qwen4_draft_geometry();
+
+[[loom::pure]]
+LOOM_TEMPLATE_DECL("dflash.features") QwenDraftFeatures qwen4_draft_features();
+
+[[loom::pure]]
+LOOM_TEMPLATE_DECL("dflash.rotary_step") float qwen4_draft_rotary_step();
+
+[[loom::pure]]
+LOOM_TEMPLATE_DECL("dflash.leading") Index qwen4_draft_leading();
+
+[[loom::pure]]
+LOOM_TEMPLATE_DECL("qwen_sparse.uses_dflash") bool qwen4_draft_uses_dflash();
+
+[[loom::pure, loom::symbol("dflash_domain")]]
+QwenDraftDomain qwen4_draft_domain();
+
+[[loom::pure, loom::symbol("dflash_token_id")]]
+Index qwen4_draft_token_id(Index column);
+
+[[loom::pure, loom::symbol("dflash.matrix")]]
+QwenDraftMatrix qwen4_draft_matrix(Index inputs, Index outputs);
 
 // --- Template families ---------------------------------------------------
 

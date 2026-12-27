@@ -204,16 +204,22 @@ static loom::kernel::configuration configure_capture_ids() {
   return {{1u, loom::index::cast<unsigned>(spans), 1u}, {128u, 1u, 1u}};
 }
 
-[[loom::kernel(configure_capture_ids),
-  loom::symbol("flash_next_capture_ids")]]
-void flash_next_capture_ids(Bytes epoch, Bytes input, Bytes capture,
-                            Offset capture_origin) {
+[[loom::symbol("flash_next_capture_ids_apply")]]
+void flash_next_capture_ids_apply(Bytes epoch, Bytes input, Bytes capture,
+                                  Offset capture_origin) {
   bool token_ids = true;
   Index capacity = flash_next_token_count;
   Index width = flash_next_verification_width;
   Offset row_bytes{4};
   capture_rows_apply(token_ids, capacity, width, row_bytes, epoch, input,
                      capture, capture_origin);
+}
+
+[[loom::kernel(configure_capture_ids),
+  loom::symbol("flash_next_capture_ids")]]
+void flash_next_capture_ids(Bytes epoch, Bytes input, Bytes capture,
+                            Offset capture_origin) {
+  flash_next_capture_ids_apply(epoch, input, capture, capture_origin);
 }
 
 // The PLE convolution retains nine chronological normalized input rows. Commit
@@ -233,11 +239,13 @@ static loom::kernel::configuration configure_commit_ple_history() {
           {128u, 1u, 1u}};
 }
 
-[[loom::kernel(configure_commit_ple_history),
-  loom::symbol("flash_next_commit_ple_history")]]
-void flash_next_commit_ple_history(Offset history_origin, Bytes epoch,
-                                   Bytes rows, Bytes input, Bytes arena) {
+[[loom::symbol("flash_next_commit_ple_history_apply")]]
+void flash_next_commit_ple_history_apply(Offset history_origin,
+                                         Offset capture_origin, Bytes epoch,
+                                         Bytes rows, Bytes capture,
+                                         Bytes arena) {
   Index capacity = flash_next_token_count;
+  Index capture_capacity = capture_shape().capacity;
   Index first_span =
       static_cast<Index>(loom::kernel::workgroup::id.y);
   Index span_stride =
@@ -265,10 +273,11 @@ void flash_next_commit_ple_history(Offset history_origin, Bytes epoch,
     QwenDimensions dims = qwen_dimensions();
     Index hidden = dims.hidden;
     Index width = hidden * c4;
-    auto input_bf16 = loom::buffer::cast<std::bfloat16_t>(input);
+    auto input_bf16 = loom::buffer::cast<const std::bfloat16_t>(capture);
     auto arena_bf16 = loom::buffer::cast<std::bfloat16_t>(arena);
     auto source = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
-        input_bf16, origin, loom::type::indices{capacity, width});
+        input_bf16, capture_origin,
+        loom::type::indices{capture_capacity, width});
     auto previous = loom::buffer::view<9, loom::type::dynamic>(
         arena_bf16, reader, loom::type::indices{width});
     auto output = loom::buffer::view<9, loom::type::dynamic>(
@@ -293,8 +302,8 @@ void flash_next_commit_ple_history(Offset history_origin, Bytes epoch,
       } else {
         Index tail = relative - c9;
         Index token_value = begin + tail;
-        loom::assume(loom::predicate::range(token_value, 0, 32767) &&
-                     loom::predicate::lt(token_value, capacity));
+        loom::assume(loom::predicate::ge(token_value, 0) &&
+                     loom::predicate::lt(token_value, capture_capacity));
         Index token = token_value;
         value = loom::vector::load<BFloat4>(
             source, loom::type::indices{token, channel});
@@ -303,6 +312,14 @@ void flash_next_commit_ple_history(Offset history_origin, Bytes epoch,
                           loom::type::indices{slot, channel});
     }
   }
+}
+
+[[loom::kernel(configure_commit_ple_history),
+  loom::symbol("flash_next_commit_ple_history")]]
+void flash_next_commit_ple_history(Offset history_origin, Bytes epoch,
+                                   Bytes rows, Bytes input, Bytes arena) {
+  flash_next_commit_ple_history_apply(history_origin, Offset{0}, epoch, rows,
+                                      input, arena);
 }
 
 // The activation plane remains packed in original packet order. Ordinary

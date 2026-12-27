@@ -1,0 +1,55 @@
+// Copyright 2026 stellarmuppet
+// SPDX-License-Identifier: Apache-2.0
+//
+// DFlash2 feature tap provider for qwen_sparse.decode.tap. Adapted from the
+// archived preview program/text/qwen_sparse/dflash_features.loom
+// (Copyright 2026 AMD ROCm Software, MIT).
+
+template.decl pure @qwen_sparse.uses_dflash() -> (i1)
+
+config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+template.decl pure @dflash.geometry() -> (index, index, index, i32, i1)
+
+template.decl pure @dflash.features() -> (index, index, i1)
+
+func.decl pure @qwen38_row_workers(%capacity: index, %groups_per_row: index, %units: index) -> (index)
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl pure @qwen_sparse.feature_origin(%capacity: index) -> (offset)
+
+template.decl @qwen_sparse.decode.tap(%tokens: index, %boundary: index, %epoch: buffer, %workspace: buffer, %streams: buffer, %mixed: buffer)
+
+kernel.decl @dflash_tap(%tokens: index) launch(%epoch: buffer, %source: buffer, %tap_arg: index, %origin: offset, %workspace: buffer)
+
+template.def<@qwen_sparse.decode.tap> @qwen_sparse_draft_tap(%tokens: index, %boundary: index, %epoch: buffer, %workspace: buffer, %streams: buffer, %mixed: buffer) {
+  %dflash = template.apply<@qwen_sparse.uses_dflash>() pure : () -> (i1)
+  %width = config.get @flash_next.verification_width : index
+  %c0 = index.constant 0 : index
+  %verifying = index.cmp ne, %width, %c0 : index
+  %enabled = scalar.andi %dflash, %verifying : i1
+  scf.if %enabled {
+    %first, %step, %mean = template.apply<@dflash.features>() pure : () -> (index, index, i1)
+    %c5 = index.constant 5 : index
+    %end = index.madd %c5, %step, %first : index
+    %begin = index.cmp uge, %boundary, %first : index
+    %before_end = index.cmp ult, %boundary, %end : index
+    %in_range = scalar.andi %begin, %before_end : i1
+    scf.if %in_range {
+      %distance = index.sub %boundary, %first : index
+      %remainder = index.rem %distance, %step : index
+      %selected = index.cmp eq, %remainder, %c0 : index
+      scf.if %selected {
+        %tap = index.div %distance, %step : index
+        %source = scf.select %mean, %streams, %mixed : buffer
+        %capacity = config.get @qwen38.packet_capacity : index
+        %origin = func.call pure @qwen_sparse.feature_origin(%capacity) : (index) -> (offset)
+        kernel.launch @dflash_tap[%tokens](%epoch, %source, %tap, %origin, %workspace) : [index](buffer, buffer, index, offset, buffer)
+      }
+    }
+  }
+  template.return
+}

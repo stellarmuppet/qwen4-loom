@@ -63,6 +63,50 @@ const Index qwen38_packet_capacity{384};
   loom::where(loom::predicate::range(1, 1024))]]
 const Index qwen4_rows{8};
 
+[[loom::config("dflash.linear.q8")]]
+const bool dflash_linear_q8{false};
+
+[[loom::config("dflash.confidence_percent"),
+  loom::where(loom::predicate::range(0, 100))]]
+const int dflash_confidence_percent{50};
+
+[[loom::config("qwen4.draft.leading_tokens"),
+  loom::where(loom::predicate::range(4096, 248044) &&
+              loom::predicate::multiple_of(4))]]
+const Index qwen4_draft_leading_tokens{248044};
+
+[[loom::config("runner.qwen38.verification_width"),
+  loom::where(loom::predicate::range(2, 8))]]
+const Index runner_qwen38_verification_width{8};
+
+[[loom::config("runner.qwen38.span_capacity"),
+  loom::where(loom::predicate::range(1, 2147483647))]]
+const Index runner_qwen38_span_capacity{1};
+
+[[loom::config("qwen38.attention.cache_capacity"),
+  loom::where(loom::predicate::range(1, 262144))]]
+const Index qwen38_attention_cache_capacity{8192};
+
+[[loom::config("qwen38.attention.pool_capacity"),
+  loom::where(loom::predicate::range(0, 2147483584) &&
+              loom::predicate::multiple_of(64))]]
+const Index qwen38_attention_pool_capacity{8192};
+
+[[loom::config("qwen38.feedback_capacity"),
+  loom::where(loom::predicate::range(1, 2147483647))]]
+const Index qwen38_feedback_capacity{8};
+
+[[loom::config("flash_next.epoch_capacity"),
+  loom::where(loom::predicate::range(1, 32768))]]
+const Index flash_next_epoch_capacity{384};
+
+[[loom::config("qwen4.checkpoint"),
+  loom::where(loom::predicate::range(0, 2))]]
+const Index qwen4_checkpoint{0};
+
+[[loom::config("qwen4.activations.q8_1")]]
+const bool qwen4_activations_q8_1{false};
+
 // --- Geometry providers --------------------------------------------------
 
 [[loom::pure]]

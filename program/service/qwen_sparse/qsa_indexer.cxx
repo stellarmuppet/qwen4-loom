@@ -261,7 +261,7 @@ template <class WeightView>
     Index coordinate_field, Index mixed, bool remapped, Index source_capacity,
     Index origin_capacity, Offset coordinate_origin, Bytes source_inputs_arg,
     Bytes origins_arg, Offset tail_origin, Bytes epoch, Bytes rows, Bytes raw,
-    Bytes arena) {
+    Offset raw_origin, Bytes arena) {
   Bytes source_inputs =
       loom::buffer::assume::memory_space<loom::memory_space::constant>(
           source_inputs_arg);
@@ -279,9 +279,7 @@ template <class WeightView>
   Index c4{4};
   Offset origin{0};
   Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
-  Index lane_width = loom::template_apply<qwen4_lane_size>();
-  loom::assume(loom::predicate::ge(lane, 0) &&
-               loom::predicate::lt(lane, lane_width));
+  loom::assume(loom::predicate::ge(lane, 0));
   for (Index span = c0; span < span_count; span = span + c1) {
     bool publish = span_publishes(verification, epoch, span);
     if (publish) {
@@ -338,33 +336,35 @@ template <class WeightView>
       }
       auto raw_bf16 = loom::buffer::cast<const std::bfloat16_t>(raw);
       auto inputs = loom::buffer::view<loom::type::dynamic, 128>(
-          raw_bf16, origin, loom::type::indices{capacity});
+          raw_bf16, raw_origin, loom::type::indices{capacity});
       auto arena_bf16 = loom::buffer::cast<std::bfloat16_t>(arena);
       auto previous = loom::buffer::view<3, 128>(arena_bf16, reader, {});
       auto outputs = loom::buffer::view<3, 128>(arena_bf16, writer, {});
       for (Index slot = c0; slot < tail_length; slot = slot + c1) {
         Index logical = tail_begin + slot;
         bool prior = loom::index::ult(logical, first);
-        if (prior) {
-          for (Index channel = lane; channel < Index{128};
-               channel = channel + lane_width) {
-            loom::assume(loom::predicate::ge(channel, 0) &&
-                         loom::predicate::lt(channel, Index{128}));
-            auto value = loom::view::load(previous, slot, channel);
-            loom::view::store(value, outputs, slot, channel);
-          }
-        } else {
-          Index relative = logical - first;
-          Index token_value = begin + relative;
-          Index token = token_value;
-          loom::assume(loom::predicate::range(token, 0, 32767));
-          loom::assume(loom::predicate::lt(token, capacity));
-          for (Index channel = lane; channel < Index{128};
-               channel = channel + lane_width) {
-            loom::assume(loom::predicate::ge(channel, 0) &&
-                         loom::predicate::lt(channel, Index{128}));
-            auto value = loom::view::load(inputs, token, channel);
-            loom::view::store(value, outputs, slot, channel);
+        if (lane == c0) {
+          if (prior) {
+            for (Index channel = c0; channel < Index{128};
+                 channel = channel + c1) {
+              loom::assume(loom::predicate::ge(channel, 0) &&
+                           loom::predicate::lt(channel, Index{128}));
+              auto value = loom::view::load(previous, slot, channel);
+              loom::view::store(value, outputs, slot, channel);
+            }
+          } else {
+            Index relative = logical - first;
+            Index token_value = begin + relative;
+            Index token = token_value;
+            loom::assume(loom::predicate::range(token, 0, 32767));
+            loom::assume(loom::predicate::lt(token, capacity));
+            for (Index channel = c0; channel < Index{128};
+                 channel = channel + c1) {
+              loom::assume(loom::predicate::ge(channel, 0) &&
+                           loom::predicate::lt(channel, Index{128}));
+              auto value = loom::view::load(inputs, token, channel);
+              loom::view::store(value, outputs, slot, channel);
+            }
           }
         }
       }
@@ -773,7 +773,8 @@ void qsa_publish_tail_apply(Offset tail_origin, Bytes epoch, Bytes rows,
   Index verification = flash_next_verification_width;
   qsa_publish_tail_body_impl(capacity, verification, false, Index{2},
                              Index{0}, false, capacity, capacity, tail_origin,
-                             epoch, epoch, tail_origin, epoch, rows, raw, arena);
+                             epoch, epoch, tail_origin, epoch, rows, raw,
+                             Offset{0}, arena);
 }
 
 static loom::kernel::configuration configure_publish_tail(bool neural_enabled) {
@@ -799,7 +800,8 @@ void qsa_publish_tail_commit(Offset tail_origin, Bytes epoch, Bytes rows,
   Index capacity = flash_next_token_count;
   qsa_publish_tail_body_impl(capacity, Index{0}, false, Index{2}, Index{0},
                              false, capacity, capacity, tail_origin, epoch,
-                             epoch, tail_origin, epoch, rows, raw, arena);
+                             epoch, tail_origin, epoch, rows, raw, Offset{0},
+                             arena);
 }
 
 void qsa_publish_coordinates_apply(Index source_capacity, Index origin_capacity,
@@ -812,7 +814,7 @@ void qsa_publish_coordinates_apply(Index source_capacity, Index origin_capacity,
   qsa_publish_tail_body_impl(capacity, verification, true, Index{2}, Index{0},
                              false, source_capacity, origin_capacity,
                              coordinate_origin, inputs, origins, tail_origin,
-                             epoch, rows, raw, arena);
+                             epoch, rows, raw, Offset{0}, arena);
 }
 
 void qsa_publish_coordinates_mixed_apply(
@@ -824,7 +826,7 @@ void qsa_publish_coordinates_mixed_apply(
   qsa_publish_tail_body_impl(capacity, verification, true, Index{2}, Index{1},
                              false, source_capacity, origin_capacity,
                              coordinate_origin, inputs, origins, tail_origin,
-                             epoch, rows, raw, arena);
+                             epoch, rows, raw, Offset{0}, arena);
 }
 
 void qsa_publish_coordinates_remapped_apply(
@@ -836,7 +838,7 @@ void qsa_publish_coordinates_remapped_apply(
   qsa_publish_tail_body_impl(capacity, verification, true, Index{2}, Index{1},
                              true, source_capacity, origin_capacity,
                              coordinate_origin, inputs, origins, tail_origin,
-                             epoch, rows, raw, arena);
+                             epoch, rows, raw, Offset{0}, arena);
 }
 
 void qsa_publish_coordinates_commit_apply(
@@ -848,7 +850,7 @@ void qsa_publish_coordinates_commit_apply(
   qsa_publish_tail_body_impl(capacity, Index{0}, true, Index{5}, mixed_value,
                              false, source_capacity, origin_capacity,
                              coordinate_origin, inputs, origins, tail_origin,
-                             epoch, rows, raw, arena);
+                             epoch, rows, raw, Offset{0}, arena);
 }
 
 [[loom::kernel(configure_publish_tail),
@@ -895,4 +897,28 @@ void qsa_publish_coordinates_commit(
   qsa_publish_coordinates_commit_apply(
       source_capacity, origin_capacity, coordinate_origin, inputs, origins,
       tail_origin, epoch, rows, raw, arena);
+}
+
+[[loom::symbol("qsa_publish_tail_commit_at")]]
+void qsa_publish_tail_commit_at(Offset tail_origin, Bytes epoch, Bytes rows,
+                                Bytes capture, Offset raw_origin,
+                                Bytes arena) {
+  Index capacity = flash_next_token_count;
+  qsa_publish_tail_body_impl(capacity, Index{0}, false, Index{2}, Index{0},
+                             false, capacity, capacity, tail_origin, epoch,
+                             epoch, tail_origin, epoch, rows, capture,
+                             raw_origin, arena);
+}
+
+[[loom::symbol("qsa_publish_coordinates_commit_at")]]
+void qsa_publish_coordinates_commit_at(
+    Index source_capacity, Index origin_capacity, Offset coordinate_origin,
+    Bytes inputs, Bytes origins, Offset tail_origin, Bytes epoch, Bytes rows,
+    Bytes capture, Offset raw_origin, Bytes arena) {
+  Index capacity = flash_next_token_count;
+  Index mixed_value = runner_qwen38_mixed_inputs;
+  qsa_publish_tail_body_impl(capacity, Index{0}, true, Index{5}, mixed_value,
+                             false, source_capacity, origin_capacity,
+                             coordinate_origin, inputs, origins, tail_origin,
+                             epoch, rows, capture, raw_origin, arena);
 }

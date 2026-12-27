@@ -1,0 +1,64 @@
+// DFlash2 draft kernel checks: normalization, BF16 linear, SwiGLU, and
+// proposal preparation guards (portable CPU/GPU reference).
+
+kernel.decl @dflash_norm(%tokens: index) launch(%capacity: index, %compact: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+kernel.decl @dflash_linear(%active: index, %outputs: index) launch(%capacity: index, %inputs_arg: index, %outputs_arg: index, %packed: i1, %epoch: buffer, %origin: offset, %input: buffer, %weight: buffer, %output: buffer)
+kernel.decl @dflash_swiglu(%tokens: index) launch(%capacity: index, %epoch: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+check.case public @dflash_norm_rms {
+  %epoch = check.generate.fill value(2) : tensor<3xi32>
+  %input = check.generate.fill value(2.0) : tensor<2x2048xf32>
+  %weight = check.generate.fill value(1.0) : tensor<2048xbf16>
+  %output = check.generate.fill value(-1.0) : tensor<2x2048xf32>
+  %active = check.literal value(2) : index
+  %capacity = check.literal value(2) : index
+  %compact = check.literal value(0) : i1
+  kernel.launch @dflash_norm[%active](%capacity, %compact, %epoch, %input, %weight, %output) : [index](index, i1, tensor<3xi32>, tensor<2x2048xf32>, tensor<2048xbf16>, tensor<2x2048xf32>)
+  %expected = check.generate.fill value(1.0) : tensor<2x2048xf32>
+  check.expect.approximate actual(%output) expected(%expected) atol(0.00001) rtol(0.0) nan(same) : tensor<2x2048xf32>, tensor<2x2048xf32>
+  check.return
+}
+
+check.case public @dflash_norm_compact {
+  %epoch = check.generate.fill value(8) : tensor<3xi32>
+  %input = check.generate.fill value(1.0) : tensor<8x2048xf32>
+  %weight = check.generate.fill value(1.0) : tensor<2048xbf16>
+  %output = check.generate.fill value(0.0) : tensor<7x2048xbf16>
+  %active = check.literal value(8) : index
+  %capacity = check.literal value(8) : index
+  %compact = check.literal value(1) : i1
+  kernel.launch @dflash_norm[%active](%capacity, %compact, %epoch, %input, %weight, %output) : [index](index, i1, tensor<3xi32>, tensor<8x2048xf32>, tensor<2048xbf16>, tensor<7x2048xbf16>)
+  %expected = check.generate.fill value(1.0) : tensor<7x2048xbf16>
+  check.expect.bitwise actual(%output) expected(%expected) : tensor<7x2048xbf16>
+  check.return
+}
+
+check.case public @dflash_linear_bf16 {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %input = check.generate.fill value(1.0) : tensor<1x256xf32>
+  %weight = check.generate.fill value(1.0) : tensor<128x256xbf16>
+  %output = check.generate.fill value(-1.0) : tensor<1x128xf32>
+  %active = check.literal value(1) : index
+  %outs = check.literal value(128) : index
+  %capacity = check.literal value(1) : index
+  %inputs = check.literal value(256) : index
+  %packed = check.literal value(0) : i1
+  %origin = check.literal value(0) : offset
+  kernel.launch @dflash_linear[%active, %outs](%capacity, %inputs, %outs, %packed, %epoch, %origin, %input, %weight, %output) : [index, index](index, index, index, i1, tensor<3xi32>, offset, tensor<1x256xf32>, tensor<128x256xbf16>, tensor<1x128xf32>)
+  %expected = check.generate.fill value(256.0) : tensor<1x128xf32>
+  check.expect.bitwise actual(%output) expected(%expected) : tensor<1x128xf32>
+  check.return
+}
+
+check.case public @dflash_swiglu_unit {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %gate = check.generate.fill value(1.0) : tensor<1x6144xf32>
+  %up = check.generate.fill value(2.0) : tensor<1x6144xf32>
+  %output = check.generate.fill value(0.0) : tensor<1x6144xf32>
+  %active = check.literal value(1) : index
+  %capacity = check.literal value(1) : index
+  kernel.launch @dflash_swiglu[%active](%capacity, %epoch, %gate, %up, %output) : [index](index, tensor<3xi32>, tensor<1x6144xf32>, tensor<1x6144xf32>, tensor<1x6144xf32>)
+  %expected = check.generate.fill value(1.4621172) : tensor<1x6144xf32>
+  check.expect.approximate actual(%output) expected(%expected) atol(0.001) rtol(0.0) nan(same) : tensor<1x6144xf32>, tensor<1x6144xf32>
+  check.return
+}

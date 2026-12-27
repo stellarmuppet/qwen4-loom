@@ -89,6 +89,36 @@ LIBRARIES = {
         "program/service/qwen_sparse/qsa_attention.cxx",
         "program/service/qwen_sparse/qsa_rotary.cxx",
     ],
+    "accept": [
+        "program/model/config.cxx",
+        "program/service/qwen_sparse/accept.cxx",
+        "program/service/qwen_sparse/work.cxx",
+        "motif/sequence/qwen3_8/packet.cxx",
+        "motif/sequence/qwen3_8/span.cxx",
+        "motif/sequence/qwen3_8/input.cxx",
+        "motif/sequence/qwen3_8/feedback.cxx",
+        "motif/sequence/qwen3_8/continuation.cxx",
+        "motif/sequence/cache.cxx",
+    ],
+    "dflash_kernels": [
+        "program/model/config.cxx",
+        "program/model/draft.cxx",
+        "program/model/layout.cxx",
+        "program/model/expert_storage.cxx",
+        "program/model/ple.cxx",
+        "program/model/head.cxx",
+        "program/model/linear.cxx",
+        "program/service/qwen_sparse/dflash.cxx",
+        "program/service/qwen_sparse/work.cxx",
+        "motif/sequence/qwen3_8/packet.cxx",
+        "motif/sequence/qwen3_8/span.cxx",
+        "motif/sequence/qwen3_8/input.cxx",
+        "motif/sequence/qwen3_8/feedback.cxx",
+        "motif/sequence/qwen3_8/continuation.cxx",
+        "motif/sequence/cache.cxx",
+        "motif/tensor/sampling.cxx",
+        "motif/tensor/random.cxx",
+    ],
     "qsa_selection": [
         "program/model/config.cxx",
         "motif/attention/qsa/cohort.cxx",
@@ -107,6 +137,10 @@ LIBRARIES = {
     ],
 }
 
+TEST_CONFIGS = {
+    "dflash_q8_test.loom": ["dflash.linear.q8=true"],
+}
+
 TESTS = [
     ("dense_kernels_test.loom", "dense"),
     ("epoch_continuation_test.loom", "epoch_continuation"),
@@ -120,6 +154,9 @@ TESTS = [
     ("ple_paging_test.loom", "ple_paging"),
     ("qsa_attention_test.loom", "qsa_attention"),
     ("qsa_selection_qwen4_test.loom", "qsa_selection"),
+    ("dflash_kernels_test.loom", "dflash_kernels"),
+    ("dflash_q8_test.loom", "dflash_kernels"),
+    ("accept_spans_test.loom", "accept"),
 ]
 
 def run(command, cwd, timeout=600):
@@ -223,6 +260,8 @@ def main():
             f"--target={target}", f"--library={libs[lib]}",
             f"--device={args.device}",
         ]
+        for binding in TEST_CONFIGS.get(test, []):
+            command.append(f"--config={binding}")
         if args.sanitizer:
             command.append(f"--sanitizer={args.sanitizer}")
         if args.device.startswith("amdgpu"):

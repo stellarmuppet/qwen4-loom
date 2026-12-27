@@ -433,6 +433,17 @@ void qsa_publish_coordinates_commit_apply(
     Bytes inputs, Bytes origins, Offset tail_origin, Bytes epoch, Bytes rows,
     Bytes raw, Bytes arena);
 
+[[loom::symbol("qsa_publish_tail_commit_at")]]
+void qsa_publish_tail_commit_at(Offset tail_origin, Bytes epoch, Bytes rows,
+                                Bytes capture, Offset raw_origin,
+                                Bytes arena);
+
+[[loom::symbol("qsa_publish_coordinates_commit_at")]]
+void qsa_publish_coordinates_commit_at(
+    Index source_capacity, Index origin_capacity, Offset coordinate_origin,
+    Bytes inputs, Bytes origins, Offset tail_origin, Bytes epoch, Bytes rows,
+    Bytes capture, Offset raw_origin, Bytes arena);
+
 void qsa_merge_cohorts_apply(Bytes epoch, Bytes selected, Bytes cohorts);
 
 void qsa_cohort_attention_apply(Offset key_origin, Offset value_origin,

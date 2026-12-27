@@ -101,18 +101,59 @@ void qwen_sparse_embed_kernel(Bytes epoch, Bytes token_ids, ConstBytes weight,
   }
 }
 
+static loom::kernel::configuration configure_dflash_embed(Index count) {
+  Index workers = qwen4_head_workers(count, Index{1}, Index{256});
+  return {{loom::index::cast<unsigned>(workers), 1u, 1u},
+          {1u, 1u, 1u}};
+}
+
+[[loom::kernel(configure_dflash_embed), loom::symbol("dflash_embed")]]
+void dflash_embed_kernel(Index capacity, Bytes epoch, ConstBytes input,
+                         ConstBytes weight, Bytes output) {
+  Index live = qwen4_head_live_tokens(epoch, capacity);
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index packets = Index{256};
+  auto tokens_i32 = loom::buffer::cast<const int>(input);
+  auto tokens = loom::buffer::view<loom::type::dynamic>(
+      tokens_i32, Offset{0}, loom::type::indices{capacity});
+  auto table = loom::buffer::view<248320, 256, 8>(
+      loom::buffer::cast<const BFloat>(weight), Offset{0}, {});
+  auto result = loom::buffer::view<loom::type::dynamic, loom::type::dynamic, 8>(
+      loom::buffer::cast<float>(output), Offset{0},
+      loom::type::indices{capacity, packets});
+  for (Index row = worker; row < live; row = row + workers) {
+    loom::assume(loom::predicate::ge(row, 0) && loom::predicate::lt(row, live));
+    int word = loom::view::load(tokens, row);
+    Index id = loom::index::cast(word);
+    loom::assume(loom::predicate::range(id, 0, 248319));
+    for (Index packet = Index{0}; packet < packets;
+         packet = packet + Index{1}) {
+      BFloat8 raw = loom::vector::load<BFloat8>(
+          table, loom::type::indices{id, packet, Index{0}});
+      Float8 wide = loom::convert<Float8>(raw);
+      loom::vector::store(wide, result,
+                          loom::type::indices{row, packet, Index{0}});
+    }
+  }
+}
+
 [[loom::command_program, loom::symbol("qwen4_embedding")]]
 void qwen4_embedding_command(bool draft, Index count,
                              [[loom::launch]] Bytes parameters, Bytes epoch,
                              Bytes input, Bytes output) {
-  (void)draft;
-  (void)count;
   auto table_view = loom::command::parameter<loom::type::shape<248320, 2048>,
                                              const BFloat>(
       parameters, "model.language_model.embed_tokens.weight");
   auto table_base = loom::command::base(table_view);
   auto table = loom::buffer::cast<const unsigned char>(table_base);
-  loom::kernel::launch<qwen_sparse_embed_kernel>(epoch, input, table, output);
+  if (draft) {
+    loom::kernel::launch<dflash_embed_kernel>(
+        loom::kernel::workload(count), count, epoch, input, table, output);
+  } else {
+    loom::kernel::launch<qwen_sparse_embed_kernel>(epoch, input, table,
+                                                   output);
+  }
 }
 
 // --- Output row selection ------------------------------------------------
@@ -782,18 +823,120 @@ void flash_next_vocabulary_kernel(bool expanded, Bytes epoch, ConstBytes input,
   }
 }
 
+static loom::kernel::configuration configure_draft_vocabulary() {
+  Index rows = qwen4_head_output_capacity();
+  QwenDraftDomain domain = qwen4_draft_domain();
+  Index batch_size = rows > Index{4} ? Index{8} : Index{4};
+  Index batches = (rows + batch_size - Index{1}) / batch_size;
+  Index panels = batches * domain.stride;
+  Index units = loom::target::execution::unit_count();
+  Index budget = units * Index{32};
+  Index workers = loom::index::min(panels, budget);
+  unsigned lane_width = loom::target::subgroup::size();
+  return {{loom::index::cast<unsigned>(workers), 1u, 1u},
+          {lane_width, 1u, 1u}};
+}
+
+[[loom::kernel(configure_draft_vocabulary),
+  loom::symbol("flash_next_draft_vocabulary")]]
+void flash_next_draft_vocabulary_kernel(Bytes epoch, ConstBytes input,
+                                        ConstBytes weight, Bytes output) {
+  Index rows = qwen4_head_output_capacity();
+  Index count = qwen4_head_live_tokens(epoch, rows);
+  QwenDraftDomain domain = qwen4_draft_domain();
+  Index columns = domain.stride;
+  Index batch_size = rows > Index{4} ? Index{8} : Index{4};
+  Index batches = (count + batch_size - Index{1}) / batch_size;
+  Index panels = batches * columns;
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index group_size = loom::template_apply<qwen4_lane_size>();
+  auto out_bf16 = loom::buffer::cast<BFloat>(output);
+  auto scores = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      out_bf16, Offset{0}, loom::type::indices{rows, columns});
+  for (Index panel = worker; panel < panels; panel = panel + workers) {
+    Index batch = panel / columns;
+    Index column = panel - batch * columns;
+    Index first = batch * batch_size;
+    Index weight_row = qwen4_draft_token_id(column);
+    if (batch_size == Index{8}) {
+      Qwen4VocabBatch8 p = qwen4_vocab_cohort8(
+          weight_row, first, count, input, weight, lane, group_size);
+      float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+      float s1 = loom::template_apply<qwen4_reduce_sum>(p.v1);
+      float s2 = loom::template_apply<qwen4_reduce_sum>(p.v2);
+      float s3 = loom::template_apply<qwen4_reduce_sum>(p.v3);
+      float s4 = loom::template_apply<qwen4_reduce_sum>(p.v4);
+      float s5 = loom::template_apply<qwen4_reduce_sum>(p.v5);
+      float s6 = loom::template_apply<qwen4_reduce_sum>(p.v6);
+      float s7 = loom::template_apply<qwen4_reduce_sum>(p.v7);
+      if (lane == Index{0}) {
+        if (first < count)
+          loom::view::store(static_cast<BFloat>(s0), scores, first, column);
+        if (first + Index{1} < count)
+          loom::view::store(static_cast<BFloat>(s1), scores,
+                            first + Index{1}, column);
+        if (first + Index{2} < count)
+          loom::view::store(static_cast<BFloat>(s2), scores,
+                            first + Index{2}, column);
+        if (first + Index{3} < count)
+          loom::view::store(static_cast<BFloat>(s3), scores,
+                            first + Index{3}, column);
+        if (first + Index{4} < count)
+          loom::view::store(static_cast<BFloat>(s4), scores,
+                            first + Index{4}, column);
+        if (first + Index{5} < count)
+          loom::view::store(static_cast<BFloat>(s5), scores,
+                            first + Index{5}, column);
+        if (first + Index{6} < count)
+          loom::view::store(static_cast<BFloat>(s6), scores,
+                            first + Index{6}, column);
+        if (first + Index{7} < count)
+          loom::view::store(static_cast<BFloat>(s7), scores,
+                            first + Index{7}, column);
+      }
+    } else {
+      Qwen4VocabBatch4 p = qwen4_vocab_cohort4(
+          weight_row, first, count, input, weight, lane, group_size);
+      float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+      float s1 = loom::template_apply<qwen4_reduce_sum>(p.v1);
+      float s2 = loom::template_apply<qwen4_reduce_sum>(p.v2);
+      float s3 = loom::template_apply<qwen4_reduce_sum>(p.v3);
+      if (lane == Index{0}) {
+        if (first < count)
+          loom::view::store(static_cast<BFloat>(s0), scores, first, column);
+        if (first + Index{1} < count)
+          loom::view::store(static_cast<BFloat>(s1), scores,
+                            first + Index{1}, column);
+        if (first + Index{2} < count)
+          loom::view::store(static_cast<BFloat>(s2), scores,
+                            first + Index{2}, column);
+        if (first + Index{3} < count)
+          loom::view::store(static_cast<BFloat>(s3), scores,
+                            first + Index{3}, column);
+      }
+    }
+  }
+}
+
 [[loom::command_program, loom::symbol("qwen4_vocabulary")]]
 void qwen4_vocabulary_command(bool draft, bool expanded,
                               [[loom::launch]] Bytes parameters, Bytes epoch,
                               Bytes input, Bytes output) {
-  (void)draft;
   auto table_view = loom::command::parameter<loom::type::shape<248320, 2048>,
                                              const BFloat>(
       parameters, "lm_head.weight");
   auto table_base = loom::command::base(table_view);
   auto table = loom::buffer::cast<const unsigned char>(table_base);
-  loom::kernel::launch<flash_next_vocabulary_kernel>(expanded, epoch, input,
-                                                      table, output);
+  if (draft) {
+    (void)expanded;
+    loom::kernel::launch<flash_next_draft_vocabulary_kernel>(epoch, input,
+                                                             table, output);
+  } else {
+    loom::kernel::launch<flash_next_vocabulary_kernel>(
+        expanded, epoch, input, table, output);
+  }
 }
 
 [[loom::command_program, loom::symbol("qwen4_output_projection")]]
