@@ -37,6 +37,113 @@ namespace {
 }
 
 template <class WeightView>
+[[loom::inline]] void qsa_normalize_rotate_axes_vector(
+    Index width_arg, Index position0, Index position1, Index position2,
+    Bytes input, Offset input_origin, WeightView weight, Bytes output,
+    Offset output_origin, Index output_group_stride, Index lane,
+    Index lane_width) {
+  Index width = width_arg;
+  loom::assume(loom::predicate::range(width, 128, 256));
+  loom::assume(loom::predicate::multiple_of(width, 32));
+  Index c0{0};
+  Index c16{16};
+  Index c32{32};
+  auto input_bf16 = loom::buffer::cast<const std::bfloat16_t>(input);
+  auto output_bf16 = loom::buffer::cast<std::bfloat16_t>(output);
+  auto inputs = loom::buffer::view<loom::type::dynamic>(
+      input_bf16, input_origin, loom::type::indices{width});
+  Index groups = width / c16;
+  Index output_extent = groups * output_group_stride;
+  auto outputs = loom::buffer::view<loom::type::dynamic>(
+      output_bf16, output_origin, loom::type::indices{output_extent});
+  Index slots = width / c32;
+  float partial = 0.0f;
+  for (Index vlane = lane; vlane < c32; vlane = vlane + lane_width) {
+    loom::assume(loom::predicate::ge(vlane, 0) &&
+                 loom::predicate::lt(vlane, c32));
+    for (Index slot = c0; slot < slots; slot = slot + Index{1}) {
+      Index channel = slot * c32 + vlane;
+      loom::assume(loom::predicate::ge(channel, 0) &&
+                   loom::predicate::lt(channel, width));
+      auto packed = loom::view::load(inputs, channel);
+      float value = static_cast<float>(packed);
+      partial = loom::scalar::fmaf(value, value, partial);
+    }
+  }
+  float sum = loom::template_apply<qwen4_reduce_sum>(partial);
+  float width_f32 =
+      static_cast<float>(loom::index::cast<unsigned int>(width));
+  float mean = sum / width_f32;
+  float epsilon = 9.9999999999999995e-07f;
+  float biased = mean + epsilon;
+  float inverse = loom::scalar::approximate::rsqrtf(biased);
+  for (Index vlane = lane; vlane < c32; vlane = vlane + lane_width) {
+    loom::assume(loom::predicate::ge(vlane, 0) &&
+                 loom::predicate::lt(vlane, c32));
+    float low = 0.0f;
+    float high = 0.0f;
+    for (Index slot = c0; slot < slots; slot = slot + Index{1}) {
+      Index channel = slot * c32 + vlane;
+      loom::assume(loom::predicate::ge(channel, 0) &&
+                   loom::predicate::lt(channel, width));
+      auto packed = loom::view::load(inputs, channel);
+      float value = static_cast<float>(packed);
+      float gamma = static_cast<float>(loom::view::load(weight, channel));
+      float unit = value * inverse;
+      float scaled = unit * gamma;
+      std::bfloat16_t normalized = static_cast<std::bfloat16_t>(scaled);
+      if (slot == c0) {
+        low = static_cast<float>(normalized);
+      } else {
+        if (slot == Index{1}) {
+          high = static_cast<float>(normalized);
+        }
+        Index group_index = channel / c16;
+        Index component = channel % c16;
+        Index destination = group_index * output_group_stride + component;
+        loom::assume(loom::predicate::ge(destination, 0) &&
+                     loom::predicate::lt(destination, output_extent));
+        loom::view::store(normalized, outputs, destination);
+      }
+    }
+    Index group_index = vlane / c16;
+    Index component = vlane % c16;
+    Index low_dest = group_index * output_group_stride + component;
+    Index high_channel = vlane + c32;
+    Index high_group = high_channel / c16;
+    Index high_component = high_channel % c16;
+    Index high_dest = high_group * output_group_stride + high_component;
+    Index axis = vlane % Index{3};
+    Index axis_position = position0;
+    if (axis == Index{1}) {
+      axis_position = position1;
+    } else if (axis == Index{2}) {
+      axis_position = position2;
+    }
+    QsaRotaryCoefficients coefficients =
+        qsa_rotary_coefficients(axis_position, vlane);
+    float sine = static_cast<float>(coefficients.sine);
+    float cosine = static_cast<float>(coefficients.cosine);
+    float low_cosine = low * cosine;
+    float high_sine = high * sine;
+    float high_cosine = high * cosine;
+    float low_sine = low * sine;
+    float rotated_low = low_cosine - high_sine;
+    float rotated_high = high_cosine + low_sine;
+    std::bfloat16_t low_packed =
+        static_cast<std::bfloat16_t>(rotated_low);
+    std::bfloat16_t high_packed =
+        static_cast<std::bfloat16_t>(rotated_high);
+    loom::assume(loom::predicate::ge(low_dest, 0) &&
+                 loom::predicate::lt(low_dest, output_extent));
+    loom::assume(loom::predicate::ge(high_dest, 0) &&
+                 loom::predicate::lt(high_dest, output_extent));
+    loom::view::store(low_packed, outputs, low_dest);
+    loom::view::store(high_packed, outputs, high_dest);
+  }
+}
+
+template <class WeightView>
 [[loom::inline]] void qsa_prepare_queries_body(
     Index mixed, bool remapped, Index source_capacity, Index origin_capacity,
     Bytes inputs, Bytes origins, Index width, Index heads, Index head_stride,
@@ -47,9 +154,19 @@ template <class WeightView>
   Index c0{0};
   Index c1{1};
   Offset element_bytes{2};
-  for (Index linear_head = c0; linear_head < end;
-       linear_head = linear_head + c1) {
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  for (Index linear_head = worker; linear_head < end;
+       linear_head = linear_head + workers) {
+    loom::assume(loom::predicate::ge(linear_head, 0) &&
+                 loom::predicate::lt(linear_head, end));
     Index token = linear_head / heads;
+    loom::assume(loom::predicate::ge(token, 0) &&
+                 loom::predicate::lt(token, tokens));
     Index position0 = qsa_flash_next_token_coordinate(
         mixed, remapped, source_capacity, origin_capacity, mapping, inputs,
         origins, token, c0);
@@ -63,9 +180,9 @@ template <class WeightView>
     Index output_element = linear_head * width;
     Offset input_origin = loom::index::scale(input_element, element_bytes);
     Offset output_origin = loom::index::scale(output_element, element_bytes);
-    qsa_normalize_rotate_axes_weighted(width, position0, position1, position2,
-                                       input, input_origin, weight, output,
-                                       output_origin, Index{16});
+    qsa_normalize_rotate_axes_vector(
+        width, position0, position1, position2, input, input_origin, weight,
+        output, output_origin, Index{16}, lane, lane_width);
   }
 }
 
@@ -161,6 +278,10 @@ template <class WeightView>
   Index c3{3};
   Index c4{4};
   Offset origin{0};
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
   for (Index span = c0; span < span_count; span = span + c1) {
     bool publish = span_publishes(verification, epoch, span);
     if (publish) {
@@ -190,7 +311,7 @@ template <class WeightView>
       Index tail_length = logical_end % c4;
       Index tail_begin = logical_end - tail_length;
       if (publish_coordinates) {
-        if (tail_length != c0) {
+        if (tail_length != c0 && lane == c0) {
           QsaRowState coordinate_state =
               qsa_flash_next_row_state(rows, row, first, coordinate_origin);
           auto arena_i32 = loom::buffer::cast<int>(arena);
@@ -200,17 +321,18 @@ template <class WeightView>
           Index source_first = loom::index::cast(source_word);
           int input_word = loom::view::load(record, coordinate_field);
           Index input_begin = loom::index::cast(input_word);
-          for (Index lane = c0; lane < c4; lane = lane + c1) {
+          for (Index axis_lane = c0; axis_lane < c4; axis_lane = axis_lane + c1) {
             int coordinate_word = 0;
-            bool is_axis = loom::index::ult(lane, c3);
+            bool is_axis = loom::index::ult(axis_lane, c3);
             if (is_axis) {
               Index coordinate = qsa_group_coordinate(
                   mixed, remapped, source_capacity, origin_capacity,
                   coordinate_origin, tail_begin, first, source_first,
-                  input_begin, row, lane, source_inputs, origins, rows, arena);
+                  input_begin, row, axis_lane, source_inputs, origins, rows,
+                  arena);
               coordinate_word = loom::index::cast<int>(coordinate);
             }
-            loom::view::store(coordinate_word, coordinates, lane);
+            loom::view::store(coordinate_word, coordinates, axis_lane);
           }
         }
       }
@@ -224,8 +346,10 @@ template <class WeightView>
         Index logical = tail_begin + slot;
         bool prior = loom::index::ult(logical, first);
         if (prior) {
-          for (Index channel = c0; channel < Index{128};
-               channel = channel + c1) {
+          for (Index channel = lane; channel < Index{128};
+               channel = channel + lane_width) {
+            loom::assume(loom::predicate::ge(channel, 0) &&
+                         loom::predicate::lt(channel, Index{128}));
             auto value = loom::view::load(previous, slot, channel);
             loom::view::store(value, outputs, slot, channel);
           }
@@ -235,8 +359,10 @@ template <class WeightView>
           Index token = token_value;
           loom::assume(loom::predicate::range(token, 0, 32767));
           loom::assume(loom::predicate::lt(token, capacity));
-          for (Index channel = c0; channel < Index{128};
-               channel = channel + c1) {
+          for (Index channel = lane; channel < Index{128};
+               channel = channel + lane_width) {
+            loom::assume(loom::predicate::ge(channel, 0) &&
+                         loom::predicate::lt(channel, Index{128}));
             auto value = loom::view::load(inputs, token, channel);
             loom::view::store(value, outputs, slot, channel);
           }
@@ -452,8 +578,9 @@ void qsa_prepare_queries_remapped_apply(Index source_capacity,
 static loom::kernel::configuration configure_prepare_queries(
     bool neural_enabled, Index head_capacity) {
   (void)head_capacity;
-  Index groups = neural_enabled ? Index{1} : Index{0};
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u}, {1u, 1u, 1u}};
+  Index groups = neural_enabled ? Index{64} : Index{0};
+  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_prepare_queries), loom::symbol("qsa_prepare_queries")]]
@@ -651,7 +778,8 @@ void qsa_publish_tail_apply(Offset tail_origin, Bytes epoch, Bytes rows,
 
 static loom::kernel::configuration configure_publish_tail(bool neural_enabled) {
   Index groups = neural_enabled ? Index{1} : Index{0};
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u}, {1u, 1u, 1u}};
+  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_publish_tail), loom::symbol("qsa_publish_tail")]]
@@ -661,7 +789,7 @@ void qsa_publish_tail(Offset tail_origin, Bytes epoch, Bytes rows, Bytes raw,
 }
 
 static loom::kernel::configuration configure_publish_tail_commit() {
-  return {{1u, 1u, 1u}, {1u, 1u, 1u}};
+  return {{1u, 1u, 1u}, {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_publish_tail_commit),

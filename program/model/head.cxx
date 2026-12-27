@@ -11,6 +11,8 @@
 
 #include <loomcxx/target.h>
 
+#include <loomcxx/target.h>
+
 // --- Local geometry helpers ---------------------------------------------
 
 [[loom::pure, loom::inline]]
@@ -164,15 +166,85 @@ void flash_next_select_output_rows_kernel(Bytes epoch, ConstBytes residual,
 
 // --- Final hyper-connection mixer ---------------------------------------
 
-static loom::kernel::configuration configure_final_mixer(Index row_capacity,
-                                                         Index active_rows) {
-  (void)row_capacity;
-  Index workers = qwen4_head_workers(active_rows * Index{4}, Index{1},
-                                     Index{256});
-  return {{loom::index::cast<unsigned>(workers), 1u, 1u}, {1u, 1u, 1u}};
+struct HeadHcBatch4 {
+  float v0;
+  float v1;
+  float v2;
+  float v3;
+};
+
+[[loom::inline]]
+static HeadHcBatch4 head_hc_dot4(Index width, Index row, Index first, Index end,
+                                 ConstBytes input, ConstBytes weight,
+                                 Index input_rows, Index lane,
+                                 Index lane_width) {
+  loom::assume(loom::predicate::ge(first, 0));
+  loom::assume(loom::predicate::ge(end, 1));
+  loom::assume(loom::predicate::lt(first, end));
+  Index last = end - Index{1};
+  Index t0 = first;
+  Index t1 = loom::index::min(first + Index{1}, last);
+  Index t2 = loom::index::min(first + Index{2}, last);
+  Index t3 = loom::index::min(first + Index{3}, last);
+  loom::assume(loom::predicate::ge(last, 0) && loom::predicate::lt(last, end));
+  loom::assume(loom::predicate::ge(t0, 0) && loom::predicate::lt(t0, end));
+  loom::assume(loom::predicate::ge(t1, 0) && loom::predicate::lt(t1, end));
+  loom::assume(loom::predicate::ge(t2, 0) && loom::predicate::lt(t2, end));
+  loom::assume(loom::predicate::ge(t3, 0) && loom::predicate::lt(t3, end));
+  loom::assume(loom::predicate::ge(row, 0));
+  auto input_bf16 = loom::buffer::cast<const BFloat>(input);
+  auto input_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      input_bf16, Offset{0}, loom::type::indices{input_rows, width});
+  auto weight_bf16 = loom::buffer::cast<const BFloat>(weight);
+  auto weight_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      weight_bf16, Offset{0}, loom::type::indices{row + Index{1}, width});
+  Index chunks = width / (lane_width * Index{8});
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  Float4 zero = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+  Float4 a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+  for (Index k = Index{0}; k < chunks; k = k + Index{1}) {
+    Index col = k * (lane_width * Index{8}) + lane * Index{8};
+    loom::assume(loom::predicate::ge(col, 0));
+    BFloat8 wv = loom::vector::load<BFloat8>(
+        weight_view, loom::type::indices{row, col});
+    BFloat8 x0 = loom::vector::load<BFloat8>(
+        input_view, loom::type::indices{t0, col});
+    a0 = loom::vector::dot2f(x0, wv, a0);
+    if (first + Index{1} < end) {
+      BFloat8 x1 = loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t1, col});
+      a1 = loom::vector::dot2f(x1, wv, a1);
+    }
+    if (first + Index{2} < end) {
+      BFloat8 x2 = loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t2, col});
+      a2 = loom::vector::dot2f(x2, wv, a2);
+    }
+    if (first + Index{3} < end) {
+      BFloat8 x3 = loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t3, col});
+      a3 = loom::vector::dot2f(x3, wv, a3);
+    }
+  }
+  return {loom::vector::reduce::addf(a0, 0.0f),
+          loom::vector::reduce::addf(a1, 0.0f),
+          loom::vector::reduce::addf(a2, 0.0f),
+          loom::vector::reduce::addf(a3, 0.0f)};
 }
 
-[[loom::kernel(configure_final_mixer), loom::symbol("qwen4_final_hc_normalize")]]
+static loom::kernel::configuration configure_final_normalize(Index row_capacity,
+                                                             Index active_rows) {
+  (void)active_rows;
+  Index workers = loom::index::min(loom::index::max(row_capacity, Index{1}),
+                                   Index{256});
+  return {{loom::index::cast<unsigned>(workers),
+           loom::index::cast<unsigned>(Index{4}), 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
+}
+
+[[loom::kernel(configure_final_normalize),
+  loom::symbol("qwen4_final_hc_normalize")]]
 void qwen4_final_hc_normalize_kernel(Index row_capacity, Index active_rows,
                                      Bytes epoch, ConstBytes selected,
                                      ConstBytes gamma, Bytes normalized) {
@@ -180,6 +252,9 @@ void qwen4_final_hc_normalize_kernel(Index row_capacity, Index active_rows,
   Index end = qwen4_head_live_tokens(epoch, row_capacity);
   Index worker = static_cast<Index>(loom::kernel::workgroup::id.x);
   Index workers = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index stream = static_cast<Index>(loom::kernel::workgroup::id.y);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
   auto selected_bf16 = loom::buffer::cast<const BFloat>(selected);
   auto gamma_f32 = loom::buffer::cast<const float>(gamma);
   auto out_bf16 = loom::buffer::cast<BFloat>(normalized);
@@ -188,84 +263,130 @@ void qwen4_final_hc_normalize_kernel(Index row_capacity, Index active_rows,
   auto output_view = loom::buffer::view<loom::type::dynamic, 4, 2048>(
       out_bf16, Offset{0}, loom::type::indices{row_capacity});
   auto gamma_view = loom::buffer::view<4, 2048>(gamma_f32, Offset{0}, {});
-  Index tasks = end * Index{4};
-  Index last_task = tasks - Index{1};
-  for (Index task = worker; task < tasks; task = task + workers) {
-    loom::assume(loom::predicate::range(task, 0, last_task));
-    Index token = task / Index{4};
-    Index stream = task % Index{4};
+  loom::assume(loom::predicate::ge(stream, 0) &&
+               loom::predicate::lt(stream, Index{4}));
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  for (Index token = worker; token < end; token = token + workers) {
     loom::assume(loom::predicate::ge(token, 0) &&
                  loom::predicate::lt(token, row_capacity));
-    loom::assume(loom::predicate::range(stream, 0, 3));
-    float total = 0.0f;
-    for (Index ch = Index{0}; ch < Index{2048}; ch = ch + Index{1}) {
-      loom::assume(loom::predicate::range(ch, 0, 2047));
-      auto raw = loom::view::load(input_view, token, stream, ch);
-      float value = static_cast<float>(raw);
-      total = total + value * value;
+    Float8 sum_vec = Float8{0.0f, 0.0f, 0.0f, 0.0f,
+                            0.0f, 0.0f, 0.0f, 0.0f};
+    for (Index chunk = lane; chunk < Index{256}; chunk = chunk + lane_width) {
+      Index ch = chunk * Index{8};
+      loom::assume(loom::predicate::ge(ch, 0) &&
+                   loom::predicate::le(ch, Index{2040}));
+      BFloat8 stored = loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{token, stream, ch});
+      Float8 values = loom::convert<Float8>(stored);
+      sum_vec = loom::vector::fmaf(values, values, sum_vec);
     }
+    float local = loom::vector::reduce::addf(sum_vec, 0.0f);
+    float total = loom::template_apply<qwen4_reduce_sum>(local);
     float mean = total / 2048.0f;
-    float inverse = loom::scalar::approximate::rsqrtf(mean + 9.9999999999999995e-07f);
-    for (Index ch = Index{0}; ch < Index{2048}; ch = ch + Index{1}) {
-      loom::assume(loom::predicate::range(ch, 0, 2047));
-      auto raw = loom::view::load(input_view, token, stream, ch);
-      float value = static_cast<float>(raw);
-      float scale = loom::view::load(gamma_view, stream, ch);
-      float out_value = value * inverse * scale;
-      loom::view::store(static_cast<BFloat>(out_value), output_view, token,
-                        stream, ch);
+    float inverse =
+        loom::scalar::approximate::rsqrtf(mean + 9.9999999999999995e-07f);
+    Float8 inverse_vec = inverse;
+    for (Index chunk = lane; chunk < Index{256}; chunk = chunk + lane_width) {
+      Index ch = chunk * Index{8};
+      loom::assume(loom::predicate::ge(ch, 0) &&
+                   loom::predicate::le(ch, Index{2040}));
+      BFloat8 stored = loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{token, stream, ch});
+      Float8 values = loom::convert<Float8>(stored);
+      Float8 scales = loom::vector::load<Float8>(
+          gamma_view, loom::type::indices{stream, ch});
+      Float8 out = (values * inverse_vec) * scales;
+      BFloat8 packed = loom::convert<BFloat8>(out);
+      loom::vector::store(
+          packed, output_view, loom::type::indices{token, stream, ch});
     }
   }
 }
 
-[[loom::kernel(configure_final_mixer), loom::symbol("qwen4_final_hc_down")]]
+static loom::kernel::configuration configure_final_down(Index row_capacity,
+                                                        Index active_rows) {
+  (void)active_rows;
+  (void)row_capacity;
+  return {{loom::index::cast<unsigned>(Index{256}),
+           loom::index::cast<unsigned>(Index{4}), 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
+}
+
+[[loom::kernel(configure_final_down), loom::symbol("qwen4_final_hc_down")]]
 void qwen4_final_hc_down_kernel(Index row_capacity, Index active_rows,
                                 Bytes epoch, ConstBytes normalized,
                                 ConstBytes weight, Bytes lowrank) {
   (void)active_rows;
   Index end = qwen4_head_live_tokens(epoch, row_capacity);
-  Index total = end * Index{256};
-  Index global = static_cast<Index>(loom::kernel::workgroup::id.x);
-  Index stride = static_cast<Index>(loom::kernel::workgroup::count.x);
-  auto norm_bf16 = loom::buffer::cast<const BFloat>(normalized);
-  auto weight_bf16 = loom::buffer::cast<const BFloat>(weight);
+  Index row = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.y);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.y);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
   auto rank_bf16 = loom::buffer::cast<BFloat>(lowrank);
-  auto norm_view = loom::buffer::view<loom::type::dynamic, 4, 2048>(
-      norm_bf16, Offset{0}, loom::type::indices{row_capacity});
   auto rank_view = loom::buffer::view<loom::type::dynamic, 256>(
       rank_bf16, Offset{0}, loom::type::indices{row_capacity});
-  for (Index task = global; task < total; task = task + stride) {
-    loom::assume(loom::predicate::ge(task, 0) && loom::predicate::lt(task, total));
-    Index token = task / Index{256};
-    Index row = task % Index{256};
-    auto weight_view =
-        loom::buffer::view<loom::type::dynamic, 8192>(
-            weight_bf16, Offset{0}, loom::type::indices{row + Index{1}});
-    float dot = 0.0f;
-    for (Index c = Index{0}; c < Index{8192}; c = c + Index{1}) {
-      Index stream = c / Index{2048};
-      Index feature = c % Index{2048};
-      auto raw = loom::view::load(norm_view, token, stream, feature);
-      float x = static_cast<float>(raw);
-      float w = static_cast<float>(loom::view::load(weight_view, row, c));
-      dot = dot + x * w;
+  // The final mixer contracts the four normalized streams as one 8192-wide
+  // row; the normalized buffer is already stream-major contiguous.
+  loom::assume(loom::predicate::ge(row, 0) &&
+               loom::predicate::lt(row, Index{256}));
+  for (Index first = worker * Index{4}; first < end;
+       first = first + workers * Index{4}) {
+    loom::assume(loom::predicate::ge(first, 0) &&
+                 loom::predicate::lt(first, row_capacity));
+    HeadHcBatch4 p = head_hc_dot4(Index{8192}, row, first, end, normalized,
+                                  weight, row_capacity, lane, lane_width);
+    float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+    float s1 = loom::template_apply<qwen4_reduce_sum>(p.v1);
+    float s2 = loom::template_apply<qwen4_reduce_sum>(p.v2);
+    float s3 = loom::template_apply<qwen4_reduce_sum>(p.v3);
+    if (lane == Index{0}) {
+      if (first < end) {
+        float scaled = s0 * 0.25f;
+        float silu = scaled / (1.0f + loom::scalar::approximate::expf(-scaled));
+        loom::view::store(static_cast<BFloat>(silu), rank_view, first, row);
+      }
+      if (first + Index{1} < end) {
+        float scaled = s1 * 0.25f;
+        float silu = scaled / (1.0f + loom::scalar::approximate::expf(-scaled));
+        loom::view::store(static_cast<BFloat>(silu), rank_view,
+                          first + Index{1}, row);
+      }
+      if (first + Index{2} < end) {
+        float scaled = s2 * 0.25f;
+        float silu = scaled / (1.0f + loom::scalar::approximate::expf(-scaled));
+        loom::view::store(static_cast<BFloat>(silu), rank_view,
+                          first + Index{2}, row);
+      }
+      if (first + Index{3} < end) {
+        float scaled = s3 * 0.25f;
+        float silu = scaled / (1.0f + loom::scalar::approximate::expf(-scaled));
+        loom::view::store(static_cast<BFloat>(silu), rank_view,
+                          first + Index{3}, row);
+      }
     }
-    float scaled = dot * 0.25f;
-    float silu = scaled / (1.0f + loom::scalar::approximate::expf(-scaled));
-    loom::view::store(static_cast<BFloat>(silu), rank_view, token, row);
   }
 }
 
-[[loom::kernel(configure_final_mixer), loom::symbol("qwen4_final_hc_up_mix")]]
+static loom::kernel::configuration configure_final_up(Index row_capacity,
+                                                      Index active_rows) {
+  (void)row_capacity;
+  (void)active_rows;
+  return {{loom::index::cast<unsigned>(Index{2048}), 1u, 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
+}
+
+[[loom::kernel(configure_final_up), loom::symbol("qwen4_final_hc_up_mix")]]
 void qwen4_final_hc_up_mix_kernel(Index row_capacity, Index active_rows,
                                   Bytes epoch, ConstBytes normalized,
                                   ConstBytes lowrank, ConstBytes weight,
                                   Bytes mixed) {
   (void)active_rows;
   Index end = qwen4_head_live_tokens(epoch, row_capacity);
-  Index total = end * Index{2048};
-  Index global = static_cast<Index>(loom::kernel::workgroup::id.x);
-  Index stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index feature = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
   auto norm_bf16 = loom::buffer::cast<const BFloat>(normalized);
   auto rank_bf16 = loom::buffer::cast<const BFloat>(lowrank);
   auto weight_bf16 = loom::buffer::cast<const BFloat>(weight);
@@ -276,38 +397,320 @@ void qwen4_final_hc_up_mix_kernel(Index row_capacity, Index active_rows,
       rank_bf16, Offset{0}, loom::type::indices{row_capacity});
   auto mixed_view = loom::buffer::view<loom::type::dynamic, 2048>(
       mixed_bf16, Offset{0}, loom::type::indices{row_capacity});
-  for (Index task = global; task < total; task = task + stride) {
-    loom::assume(loom::predicate::ge(task, 0) && loom::predicate::lt(task, total));
-    Index token = task / Index{2048};
-    Index feature = task % Index{2048};
-    float total_terms = 0.0f;
+  auto weight_view = loom::buffer::view<8192, 256>(weight_bf16, Offset{0}, {});
+  loom::assume(loom::predicate::ge(feature, 0) &&
+               loom::predicate::lt(feature, Index{2048}));
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  Float4 zero = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+  for (Index first = Index{0}; first < end; first = first + Index{4}) {
+    Index last = end - Index{1};
+    Index t0 = first;
+    Index t1 = loom::index::min(first + Index{1}, last);
+    Index t2 = loom::index::min(first + Index{2}, last);
+    Index t3 = loom::index::min(first + Index{3}, last);
+    loom::assume(loom::predicate::ge(t0, 0) &&
+                 loom::predicate::lt(t0, row_capacity));
+    loom::assume(loom::predicate::ge(t1, 0) &&
+                 loom::predicate::lt(t1, row_capacity));
+    loom::assume(loom::predicate::ge(t2, 0) &&
+                 loom::predicate::lt(t2, row_capacity));
+    loom::assume(loom::predicate::ge(t3, 0) &&
+                 loom::predicate::lt(t3, row_capacity));
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
     for (Index stream = Index{0}; stream < Index{4}; stream = stream + Index{1}) {
-      Index row = stream * Index{2048} + feature;
-      auto weight_view =
-          loom::buffer::view<loom::type::dynamic, 256>(
-              weight_bf16, Offset{0},
-              loom::type::indices{row + Index{1}});
-      float dot = 0.0f;
-      for (Index r = Index{0}; r < Index{256}; r = r + Index{1}) {
-        auto raw = loom::view::load(rank_view, token, r);
-        float x = static_cast<float>(raw);
-        float w = static_cast<float>(loom::view::load(weight_view, row, r));
-        dot = dot + x * w;
+      Index weight_row = stream * Index{2048} + feature;
+      loom::assume(loom::predicate::ge(weight_row, 0) &&
+                   loom::predicate::lt(weight_row, Index{8192}));
+      Float4 p0 = zero, p1 = zero, p2 = zero, p3 = zero;
+      for (Index chunk = lane; chunk < Index{32};
+           chunk = chunk + lane_width) {
+        Index col = chunk * Index{8};
+        loom::assume(loom::predicate::ge(col, 0) &&
+                     loom::predicate::le(col, Index{248}));
+        BFloat8 wv = loom::vector::load<BFloat8>(
+            weight_view, loom::type::indices{weight_row, col});
+        BFloat8 x0 = loom::vector::load<BFloat8>(
+            rank_view, loom::type::indices{t0, col});
+        p0 = loom::vector::dot2f(x0, wv, p0);
+        if (first + Index{1} < end) {
+          BFloat8 x1 = loom::vector::load<BFloat8>(
+              rank_view, loom::type::indices{t1, col});
+          p1 = loom::vector::dot2f(x1, wv, p1);
+        }
+        if (first + Index{2} < end) {
+          BFloat8 x2 = loom::vector::load<BFloat8>(
+              rank_view, loom::type::indices{t2, col});
+          p2 = loom::vector::dot2f(x2, wv, p2);
+        }
+        if (first + Index{3} < end) {
+          BFloat8 x3 = loom::vector::load<BFloat8>(
+              rank_view, loom::type::indices{t3, col});
+          p3 = loom::vector::dot2f(x3, wv, p3);
+        }
       }
-      float gate = 1.0f / (1.0f + loom::scalar::approximate::expf(-dot));
-      auto raw_norm = loom::view::load(norm_view, token, stream, feature);
-      float value = gate * static_cast<float>(raw_norm);
-      total_terms = total_terms + value;
+      float s0 = loom::template_apply<qwen4_reduce_sum>(
+          loom::vector::reduce::addf(p0, 0.0f));
+      float s1 = loom::template_apply<qwen4_reduce_sum>(
+          loom::vector::reduce::addf(p1, 0.0f));
+      float s2 = loom::template_apply<qwen4_reduce_sum>(
+          loom::vector::reduce::addf(p2, 0.0f));
+      float s3 = loom::template_apply<qwen4_reduce_sum>(
+          loom::vector::reduce::addf(p3, 0.0f));
+      if (lane == Index{0}) {
+        if (first < end) {
+          float gate = 1.0f /
+              (1.0f + loom::scalar::approximate::expf(-s0));
+          float value = static_cast<float>(
+              loom::view::load(norm_view, t0, stream, feature));
+          c0 = c0 + gate * value;
+        }
+        if (first + Index{1} < end) {
+          float gate = 1.0f /
+              (1.0f + loom::scalar::approximate::expf(-s1));
+          float value = static_cast<float>(
+              loom::view::load(norm_view, t1, stream, feature));
+          c1 = c1 + gate * value;
+        }
+        if (first + Index{2} < end) {
+          float gate = 1.0f /
+              (1.0f + loom::scalar::approximate::expf(-s2));
+          float value = static_cast<float>(
+              loom::view::load(norm_view, t2, stream, feature));
+          c2 = c2 + gate * value;
+        }
+        if (first + Index{3} < end) {
+          float gate = 1.0f /
+              (1.0f + loom::scalar::approximate::expf(-s3));
+          float value = static_cast<float>(
+              loom::view::load(norm_view, t3, stream, feature));
+          c3 = c3 + gate * value;
+        }
+      }
     }
-    float mean = total_terms * 0.25f;
-    loom::view::store(static_cast<BFloat>(mean), mixed_view, token, feature);
+    if (lane == Index{0}) {
+      if (first < end) {
+        loom::view::store(static_cast<BFloat>(c0 * 0.25f), mixed_view,
+                          t0, feature);
+      }
+      if (first + Index{1} < end) {
+        loom::view::store(static_cast<BFloat>(c1 * 0.25f), mixed_view,
+                          t1, feature);
+      }
+      if (first + Index{2} < end) {
+        loom::view::store(static_cast<BFloat>(c2 * 0.25f), mixed_view,
+                          t2, feature);
+      }
+      if (first + Index{3} < end) {
+        loom::view::store(static_cast<BFloat>(c3 * 0.25f), mixed_view,
+                          t3, feature);
+      }
+    }
   }
 }
 
 // --- Vocabulary projection and sampling ---------------------------------
 
+struct Qwen4VocabBatch8 {
+  float v0;
+  float v1;
+  float v2;
+  float v3;
+  float v4;
+  float v5;
+  float v6;
+  float v7;
+};
+
+struct Qwen4VocabBatch4 {
+  float v0;
+  float v1;
+  float v2;
+  float v3;
+};
+
+[[loom::inline]]
+static Qwen4VocabBatch8 qwen4_vocab_cohort8(Index row, Index first, Index end,
+                                            ConstBytes input, ConstBytes weight,
+                                            Index lane, Index group_size) {
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, group_size));
+  loom::assume(loom::predicate::ge(first, 0) &&
+               loom::predicate::lt(first, end));
+  constexpr Index kWidth = Index{2048};
+  constexpr Index kInputs = Index{2048};
+  Index count = kWidth / (group_size * Index{8});
+  Index last = end - Index{1};
+  Index t0 = first;
+  Index t1 = loom::index::min(first + Index{1}, last);
+  Index t2 = loom::index::min(first + Index{2}, last);
+  Index t3 = loom::index::min(first + Index{3}, last);
+  Index t4 = loom::index::min(first + Index{4}, last);
+  Index t5 = loom::index::min(first + Index{5}, last);
+  Index t6 = loom::index::min(first + Index{6}, last);
+  Index t7 = loom::index::min(first + Index{7}, last);
+  loom::assume(loom::predicate::ge(last, 0) && loom::predicate::lt(last, end));
+  loom::assume(loom::predicate::ge(t0, 0) && loom::predicate::lt(t0, end));
+  loom::assume(loom::predicate::ge(t1, 0) && loom::predicate::lt(t1, end));
+  loom::assume(loom::predicate::ge(t2, 0) && loom::predicate::lt(t2, end));
+  loom::assume(loom::predicate::ge(t3, 0) && loom::predicate::lt(t3, end));
+  loom::assume(loom::predicate::ge(t4, 0) && loom::predicate::lt(t4, end));
+  loom::assume(loom::predicate::ge(t5, 0) && loom::predicate::lt(t5, end));
+  loom::assume(loom::predicate::ge(t6, 0) && loom::predicate::lt(t6, end));
+  loom::assume(loom::predicate::ge(t7, 0) && loom::predicate::lt(t7, end));
+  auto input_bf16 = loom::buffer::cast<const BFloat>(input);
+  auto input_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      input_bf16, Offset{0}, loom::type::indices{end, kInputs});
+  auto weight_bf16 = loom::buffer::cast<const BFloat>(weight);
+  auto weight_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      weight_bf16, Offset{0}, loom::type::indices{row + Index{1}, kInputs});
+  Float4 zero = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+  Float4 a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+  Float4 a4 = zero, a5 = zero, a6 = zero, a7 = zero;
+  Index lane_column = lane * Index{8};
+  for (Index k = Index{0}; k < count; k = k + Index{1}) {
+    Index col = k * (group_size * Index{8}) + lane_column;
+    BFloat8 w = loom::vector::load<BFloat8>(weight_view,
+                                            loom::type::indices{row, col});
+    BFloat8 x0 = loom::vector::load<BFloat8>(input_view,
+                                             loom::type::indices{t0, col});
+    a0 = loom::vector::dot2f(x0, w, a0);
+    if (first + Index{1} < end) {
+      BFloat8 x1 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t1, col});
+      a1 = loom::vector::dot2f(x1, w, a1);
+    }
+    if (first + Index{2} < end) {
+      BFloat8 x2 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t2, col});
+      a2 = loom::vector::dot2f(x2, w, a2);
+    }
+    if (first + Index{3} < end) {
+      BFloat8 x3 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t3, col});
+      a3 = loom::vector::dot2f(x3, w, a3);
+    }
+    if (first + Index{4} < end) {
+      BFloat8 x4 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t4, col});
+      a4 = loom::vector::dot2f(x4, w, a4);
+    }
+    if (first + Index{5} < end) {
+      BFloat8 x5 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t5, col});
+      a5 = loom::vector::dot2f(x5, w, a5);
+    }
+    if (first + Index{6} < end) {
+      BFloat8 x6 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t6, col});
+      a6 = loom::vector::dot2f(x6, w, a6);
+    }
+    if (first + Index{7} < end) {
+      BFloat8 x7 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t7, col});
+      a7 = loom::vector::dot2f(x7, w, a7);
+    }
+  }
+  return {loom::vector::reduce::addf(a0, 0.0f),
+          loom::vector::reduce::addf(a1, 0.0f),
+          loom::vector::reduce::addf(a2, 0.0f),
+          loom::vector::reduce::addf(a3, 0.0f),
+          loom::vector::reduce::addf(a4, 0.0f),
+          loom::vector::reduce::addf(a5, 0.0f),
+          loom::vector::reduce::addf(a6, 0.0f),
+          loom::vector::reduce::addf(a7, 0.0f)};
+}
+
+[[loom::inline]]
+static Qwen4VocabBatch4 qwen4_vocab_cohort4(Index row, Index first, Index end,
+                                            ConstBytes input, ConstBytes weight,
+                                            Index lane, Index group_size) {
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, group_size));
+  loom::assume(loom::predicate::ge(first, 0) &&
+               loom::predicate::lt(first, end));
+  constexpr Index kInputs = Index{2048};
+  Index count = kInputs / (group_size * Index{8});
+  Index last = end - Index{1};
+  Index t0 = first;
+  Index t1 = loom::index::min(first + Index{1}, last);
+  Index t2 = loom::index::min(first + Index{2}, last);
+  Index t3 = loom::index::min(first + Index{3}, last);
+  loom::assume(loom::predicate::ge(last, 0) && loom::predicate::lt(last, end));
+  loom::assume(loom::predicate::ge(t0, 0) && loom::predicate::lt(t0, end));
+  loom::assume(loom::predicate::ge(t1, 0) && loom::predicate::lt(t1, end));
+  loom::assume(loom::predicate::ge(t2, 0) && loom::predicate::lt(t2, end));
+  loom::assume(loom::predicate::ge(t3, 0) && loom::predicate::lt(t3, end));
+  auto input_bf16 = loom::buffer::cast<const BFloat>(input);
+  auto input_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      input_bf16, Offset{0}, loom::type::indices{end, kInputs});
+  auto weight_bf16 = loom::buffer::cast<const BFloat>(weight);
+  auto weight_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      weight_bf16, Offset{0}, loom::type::indices{row + Index{1}, kInputs});
+  Float4 zero = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+  Float4 a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+  Index lane_column = lane * Index{8};
+  for (Index k = Index{0}; k < count; k = k + Index{1}) {
+    Index col = k * (group_size * Index{8}) + lane_column;
+    BFloat8 w = loom::vector::load<BFloat8>(weight_view,
+                                            loom::type::indices{row, col});
+    BFloat8 x0 = loom::vector::load<BFloat8>(input_view,
+                                             loom::type::indices{t0, col});
+    a0 = loom::vector::dot2f(x0, w, a0);
+    if (first + Index{1} < end) {
+      BFloat8 x1 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t1, col});
+      a1 = loom::vector::dot2f(x1, w, a1);
+    }
+    if (first + Index{2} < end) {
+      BFloat8 x2 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t2, col});
+      a2 = loom::vector::dot2f(x2, w, a2);
+    }
+    if (first + Index{3} < end) {
+      BFloat8 x3 = loom::vector::load<BFloat8>(input_view,
+                                               loom::type::indices{t3, col});
+      a3 = loom::vector::dot2f(x3, w, a3);
+    }
+  }
+  return {loom::vector::reduce::addf(a0, 0.0f),
+          loom::vector::reduce::addf(a1, 0.0f),
+          loom::vector::reduce::addf(a2, 0.0f),
+          loom::vector::reduce::addf(a3, 0.0f)};
+}
+
+[[loom::inline]]
+static void qwen4_store_vocab_logit(bool expanded, Bytes output, Index rows,
+                                    Index token, Index column, float sum) {
+  loom::assume(loom::predicate::ge(token, 0) &&
+               loom::predicate::lt(token, rows));
+  if (expanded) {
+    auto out_f32 = loom::buffer::cast<float>(output);
+    auto scores = loom::buffer::view<loom::type::dynamic, 248320>(
+        out_f32, Offset{0}, loom::type::indices{rows});
+    BFloat packed = static_cast<BFloat>(sum);
+    loom::view::store(static_cast<float>(packed), scores, token, column);
+  } else {
+    auto out_bf16 = loom::buffer::cast<BFloat>(output);
+    auto scores = loom::buffer::view<loom::type::dynamic, 248320>(
+        out_bf16, Offset{0}, loom::type::indices{rows});
+    BFloat packed = static_cast<BFloat>(sum);
+    loom::view::store(packed, scores, token, column);
+  }
+}
+
 static loom::kernel::configuration configure_vocabulary() {
-  return {{256u, 1u, 1u}, {1u, 1u, 1u}};
+  Index rows = qwen4_head_output_capacity();
+  Index batch_size = rows > Index{4} ? Index{8} : Index{4};
+  Index columns = Index{248320};
+  Index batches = (rows + batch_size - Index{1}) / batch_size;
+  Index panels = batches * columns;
+  Index units = loom::target::execution::unit_count();
+  Index budget = units * Index{32};
+  Index workers = loom::index::min(panels, budget);
+  unsigned lane_width = loom::target::subgroup::size();
+  return {{loom::index::cast<unsigned>(workers), 1u, 1u},
+          {lane_width, 1u, 1u}};
 }
 
 [[loom::kernel(configure_vocabulary), loom::symbol("flash_next_vocabulary")]]
@@ -315,44 +718,66 @@ void flash_next_vocabulary_kernel(bool expanded, Bytes epoch, ConstBytes input,
                                   ConstBytes weight, Bytes output) {
   Index rows = qwen4_head_output_capacity();
   Index count = qwen4_head_live_tokens(epoch, rows);
-  Index total = count * Index{248320};
-  Index global = static_cast<Index>(loom::kernel::workgroup::id.x);
-  Index stride = static_cast<Index>(loom::kernel::workgroup::count.x);
-  auto input_bf16 = loom::buffer::cast<const BFloat>(input);
-  auto weight_bf16 = loom::buffer::cast<const BFloat>(weight);
-  auto out_bf16 = loom::buffer::cast<BFloat>(output);
-  auto out_f32 = loom::buffer::cast<float>(output);
-  for (Index task = global; task < total; task = task + stride) {
-    loom::assume(loom::predicate::ge(task, 0) && loom::predicate::lt(task, total));
-    Index token = task / Index{248320};
-    Index row = task % Index{248320};
-    auto input_view =
-        loom::buffer::view<loom::type::dynamic, 2048>(
-            input_bf16, Offset{0},
-            loom::type::indices{token + Index{1}});
-    auto weight_view =
-        loom::buffer::view<loom::type::dynamic, 2048>(
-            weight_bf16, Offset{0},
-            loom::type::indices{row + Index{1}});
-    float sum = 0.0f;
-    for (Index c = Index{0}; c < Index{2048}; c = c + Index{1}) {
-      auto raw = loom::view::load(input_view, token, c);
-      float x = static_cast<float>(raw);
-      float w = static_cast<float>(loom::view::load(weight_view, row, c));
-      sum = sum + x * w;
-    }
-    BFloat packed = static_cast<BFloat>(sum);
-    if (expanded) {
-      auto scores =
-          loom::buffer::view<loom::type::dynamic, 248320>(
-              out_f32, Offset{0}, loom::type::indices{rows});
-      float score = static_cast<float>(packed);
-      loom::view::store(score, scores, token, row);
+  Index columns = Index{248320};
+  Index batch_size = rows > Index{4} ? Index{8} : Index{4};
+  Index batches = (count + batch_size - Index{1}) / batch_size;
+  Index panels = batches * columns;
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index group_size = loom::template_apply<qwen4_lane_size>();
+  for (Index panel = worker; panel < panels; panel = panel + workers) {
+    Index batch = panel / columns;
+    Index column = panel % columns;
+    Index first = batch * batch_size;
+    if (batch_size == Index{8}) {
+      Qwen4VocabBatch8 p = qwen4_vocab_cohort8(column, first, count, input,
+                                               weight, lane, group_size);
+      if (first + Index{1} >= count) {
+        float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+        if (lane == Index{0}) {
+          qwen4_store_vocab_logit(expanded, output, rows, first, column, s0);
+        }
+        continue;
+      }
+      float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+      float s1 = loom::template_apply<qwen4_reduce_sum>(p.v1);
+      float s2 = loom::template_apply<qwen4_reduce_sum>(p.v2);
+      float s3 = loom::template_apply<qwen4_reduce_sum>(p.v3);
+      float s4 = loom::template_apply<qwen4_reduce_sum>(p.v4);
+      float s5 = loom::template_apply<qwen4_reduce_sum>(p.v5);
+      float s6 = loom::template_apply<qwen4_reduce_sum>(p.v6);
+      float s7 = loom::template_apply<qwen4_reduce_sum>(p.v7);
+      if (lane == Index{0}) {
+        if (first < count) qwen4_store_vocab_logit(expanded, output, rows, first, column, s0);
+        if (first + Index{1} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{1}, column, s1);
+        if (first + Index{2} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{2}, column, s2);
+        if (first + Index{3} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{3}, column, s3);
+        if (first + Index{4} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{4}, column, s4);
+        if (first + Index{5} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{5}, column, s5);
+        if (first + Index{6} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{6}, column, s6);
+        if (first + Index{7} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{7}, column, s7);
+      }
     } else {
-      auto scores =
-          loom::buffer::view<loom::type::dynamic, 248320>(
-              out_bf16, Offset{0}, loom::type::indices{rows});
-      loom::view::store(packed, scores, token, row);
+      Qwen4VocabBatch4 p = qwen4_vocab_cohort4(column, first, count, input,
+                                               weight, lane, group_size);
+      if (first + Index{1} >= count) {
+        float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+        if (lane == Index{0}) {
+          qwen4_store_vocab_logit(expanded, output, rows, first, column, s0);
+        }
+        continue;
+      }
+      float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+      float s1 = loom::template_apply<qwen4_reduce_sum>(p.v1);
+      float s2 = loom::template_apply<qwen4_reduce_sum>(p.v2);
+      float s3 = loom::template_apply<qwen4_reduce_sum>(p.v3);
+      if (lane == Index{0}) {
+        if (first < count) qwen4_store_vocab_logit(expanded, output, rows, first, column, s0);
+        if (first + Index{1} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{1}, column, s1);
+        if (first + Index{2} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{2}, column, s2);
+        if (first + Index{3} < count) qwen4_store_vocab_logit(expanded, output, rows, first + Index{3}, column, s3);
+      }
     }
   }
 }

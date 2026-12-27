@@ -11,11 +11,11 @@ Epic: `sw-3g9`; goal prompt: `sources/media-hub/docs/goals/qwen4-port.md`.
 
 ## Status
 
-Core port (`sw-3g9.1`–`.5`) is implemented in direct C++/loomcxx. The
-authoritative numerical contract, checkpoint identity, validation record,
-measured limits, and open questions are in
-[`docs/porting-notes.md`](docs/porting-notes.md); authoring rules and the
-toolchain baseline are in
+Core port (`sw-3g9.1`–`.5`) and the optimization pass (`sw-3g9.7`) are
+implemented in direct C++/loomcxx. The authoritative numerical contract,
+checkpoint identity, validation record, measured limits, and open questions
+are in [`docs/porting-notes.md`](docs/porting-notes.md); authoring rules and
+the toolchain baseline are in
 [`docs/cxx-authoring-notes.md`](docs/cxx-authoring-notes.md).
 
 Implemented:
@@ -53,8 +53,8 @@ Implemented:
   `paged-chat-longctx` (rows 2, ctx 200000, prefill 8192).
 
 Not in the core port: DFlash2/MTP speculative decoding (`sw-3g9.6`),
-optimization pass (`sw-3g9.7`), media-hub UI integration (`sw-3g9.8`), and the
-vision projector (`mmproj-*` is not part of the package lock).
+media-hub UI integration (`sw-3g9.8`), and the vision projector (`mmproj-*` is
+not part of the package lock).
 
 ## Checkpoints (Apache-2.0; see `NOTICE`)
 
@@ -186,12 +186,17 @@ The dated validation record in `docs/porting-notes.md` contains exact
 commands, compile reports, unit/sanitizer results, device/pool/parameter
 numbers, reference-oracle parity checks, fixture-server chat/tool/streaming
 coverage, real GPU 1 chat/reasoning probes, and measured single-card
-benchmarks for this commit. Measured performance is reported there as-run (no
-estimates); the current port is a correctness-first implementation and
-kernel-level optimization is follow-up work (`sw-3g9.7`). Full-model
-`test/smoke_chat.py` and `test/prefill_boundary.py` are provided for a faster
-optimized runtime and were not run end-to-end on the baseline because of the
-measured `~0.33 tok/s` prompt / `~0.30 tok/s` decode throughput. The core
+benchmarks for this commit. After the `sw-3g9.7` vectorization/fix pass, the
+real GPU 1 server matches both oracle greedy forward cases (`2 + 2` and
+`Hey! What's`), runs the warm 30-token prompt at `440.1 tok/s` (`68.17 ms`;
+cold first prompt `344.7 ms`, `87.0 tok/s`, dominated by expert cache fill),
+and runs plain non-speculative decode at `56.2 tok/s` (`17.8 ms/token`,
+excluding the first prompt token). The preview model-card preset enables
+DFlash2 draft speculation (`draft_depth=7`), which is still deferred to
+`sw-3g9.6`; the measured plain-decode number is not directly comparable to a
+speculative draft benchmark. Full-model `test/smoke_chat.py` and
+`test/prefill_boundary.py` were not run end-to-end on the real model; the chat
+protocol/tools/streaming paths are covered by fixture-server checks. The core
 package does not require or modify `hrx-system`, `qwen3-coder-next`, `/archive`,
 or `~/workspace`.
 

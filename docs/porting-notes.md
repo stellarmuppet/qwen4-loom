@@ -743,3 +743,111 @@ left unchanged. CPU work used `--device=task` (`x86:avx2`).
   fixture-server checks above; the full model path was probed with the three
   requests above. Do not treat the fixture-server numbers as real-weight
   model performance.
+
+### 2026-12-27 — optimization pass (`sw-3g9.7.1`–`.7.4`)
+
+All GPU 1 runs used `tools/gpu-lock run --owner qwen4-port --bead ... --mode
+functional|benchmark -- ...` on `amdgpu://1` only; the 204 W cap was left
+unchanged. CPU work used `--device=task` (`x86:avx2`).
+
+- **Correctness fixes found during profiling/parity work:**
+  - `program/model/experts.cxx` `qwen4_cache_fill_local`/`qwen4_copy_span`:
+    the baseline copy loop only copied one quarter of each 16 KiB expert tile
+    (scalar workitem stride 1024 instead of 256/vector4) and launched 64
+    workgroups, skipping the 65th tail tile containing the final 256 B of
+    F32 block scales. Fixed to a vectorized `Int4` 1024-word copy over the
+    complete record with a nested row/tile schedule (65 workgroups ×256
+    threads, avoiding AMDGPU dynamic-divisor `index.div`) and scalar tail.
+  - `motif/attention/qsa/matrix.cxx` + `program/service/qwen_sparse/
+    qsa_matrix.cxx` + `qsa_epoch.cxx`: baseline scalar `qsa_matrix_apply_head`
+    consumed only one member token per descriptor block instead of the full
+    4-block × 4-member (16-token) panel tile with per-query visibility
+    counts. Replaced with vectorized lane-per-channel-tile cohort attention
+    over all descriptor members, preserving F32 online softmax chunk order,
+    BF16 high/low probability split, `1/16` score scale, rounded attended
+    value, and sigmoid output gating. One workgroup per query head, y-workers
+    stride cohort groups.
+- **Dense/head vectorization (`sw-3g9.7.1`):** `program/model/{linear,
+  head}.cxx` now use 8-wide BF16 `dot2f` cohorts (`Qwen4Batch8/4`),
+  target-selected lane width/reduction providers (`qwen4.lane_size`,
+  `qwen4.reduce_sum`, `qwen4.reduce_sum4`, `qwen4.reduce_max`,
+  `qwen4.reduce_min_ui` in `config.cxx`), single-token fast paths for
+  decode, vectorized vocabulary/logit publication, and a vectorized
+  QSA index projection (`qwen4_index_matrix`).
+- **Expert FP8 vectorization (`sw-3g9.7.2`):** `program/model/experts.cxx`
+  computes four routes per workgroup with `F8x32` code loads + `BFloat32`/
+  `Float16` `dot2f` accumulators, lane-parallel F32 block scales, and
+  single-token fast paths while keeping native E4M3FN codes/F32 scales and
+  BF16 input/output boundaries unchanged. Router project/select are
+  lane-vectorized and use subgroup max/min reductions with stable lower-ID
+  tie order.
+- **Attention/recurrent/hyper-connection/PLE vectorization (`sw-3g9.7.3`):**
+  - `qsa_indexer.cxx`: vector lane rotation/normalization for all query/
+    index heads (`qsa_normalize_rotate_axes_vector`), parallel over heads;
+    publish-tail copies lane-parallel.
+  - `qsa_attention.cxx`: lane-parallel KV append/normalize/rotate with
+    parallel value copies.
+  - `gdn.cxx`: GDN recurrence now uses 32-key `Float32` lane state vectors
+    with 4-lane cluster reductions (`qwen4.reduce_sum4`) for GPU and the
+    original scalar column path for CPU; convolution uses lane-owned
+    4-channel `Float4` vectors; gated RMSNorm uses subgroup reductions.
+  - `hyperconnection.cxx`: vectorized fused `hc_normalize`, `hc_down`,
+    `hc_down_inject(_packed)`, `hc_inject_only(_packed)`, `hc_up_mix`,
+    `hc_matrix_up`, `hc_combine`, and `hc_combine_normalize` with 8-channel
+    lane tiles, cohort-4 token reuse, single-token fast paths, and preserved
+    BF16 rounding boundaries.
+  - `head.cxx` final hyper-connection mixer (`qwen4_final_hc_*`) vectorized
+    and fixed launch grids (previously only 4–32 single-thread workgroups).
+  - `ple_consumer.cxx` + `ple.cxx`: PLE gate/normalize now uses 8-channel
+    vector norms, BF16 `dot2f` gating, and vectorized gated/conv norms across
+    lane workgroups.
+  - `embedding` kernels were already vectorized; `qwen4_index_matrix` and
+    final HC mixer paths were included in the same pass.
+- **Remaining fidelity note:** the vectorized cohort/route4/lane schedules
+  reproduce the preview algorithms and numerical contracts at GPU bandwidth,
+  but the preview's explicit WMMA fragment specializations (`linear_bf16_tile128`,
+  `linear_expert_matrix64_split`, and QSA `vector.mma` tile paths) were not
+  translated instruction-for-instruction; the equivalent BF16-cohort/FP8-route4
+  and lane-vector paths are used instead. DFlash2/MTP speculative decode
+  remains deferred to `sw-3g9.6`.
+- **Parity validation after fixes:**
+  - `PYTHONPATH=/home/stella/media-hub-ws/scratch/qwen4-ref/pylibs
+    /home/stella/media-hub-ws/.venv/bin/python tools/check_forward_oracle.py
+    --all`: passed `what_is_2_plus_2` (`[17, 478, 220, 17]`, argmax `24.0`)
+    and `hi` (`[18103, 0, 3437, 579]`, argmax `24.25`).
+  - Real GPU 1 server (`/v1/chat/completions`, greedy temperature 0):
+    `What is 2+2?`, `enable_thinking=false`, `max_tokens=4` -> content
+    `"2 + 2"` (matches oracle fixture tokens); `Hi`, `enable_thinking=false`,
+    `max_tokens=4` -> content `"Hey! What's"` (matches oracle fixture tokens);
+    `Hi`, `reasoning_effort=low`, `max_tokens=1` -> reasoning_content `"The"`
+    (matches the baseline reasoning probe). The baseline's prior `"4"`/
+    `"4."` output was not oracle-aligned and was caused by the QSA panel and
+    cache-fill copy bugs above.
+  - Final unit runs: CPU `x86:avx2` 12 files / 44 cases passed; GPU 1
+    `amdgpu://1` 12 files / 47 cases passed; GPU access sanitizer 47/47
+    passed. Full model compile/registration: `registration=ready`, error
+    `None`, compilation `commands=7 kernels=69 reused_kernels=63 entries=132
+    warnings=0 errors=0`, parameters `phase=ready backing=elastic
+    host_bytes=33,237,237,760 reserved_bytes=4,679,073,792 final
+    committed_bytes=4,679,073,792 pending_bytes=0`.
+- **Final GPU 1 benchmark (`--mode=benchmark`, 204 W cap, single card,
+  `scratch/bench_opt_final.out`, one server):**
+  - Request 1 (`What is 2+2?`, `enable_thinking=false`, `max_tokens=1`):
+    content `"2"`, 30 prompt tokens, `prompt_ms=344.7159` = `87.03 tok/s`;
+    cold expert-cache first prompt; `qwen4_cache_fill_local` accounted for
+    ~279.1 ms of device time (host-bank fills ~68 GB/s).
+  - Request 2 (same prompt, `max_tokens=4`, warm expert cache): content
+    `"2 + 2"`, `prompt_ms=68.165435` = `440.11 tok/s` warm prefill;
+    `predicted_n=4`, `predicted_ms=53.377133` (`predicted_per_second=
+    56.20 tok/s`, i.e. 17.8 ms per generated token after the prompt token).
+  - Request 3 (`Hi`, `reasoning_effort=low`, `max_tokens=1`): content `""`,
+    `reasoning_content="The"`, 23 prompt tokens, `prompt_ms=74.468962` =
+    `308.85 tok/s`.
+  - Versus baseline (`0.333 tok/s` prompt / `0.300 tok/s` decode): warm
+    prefill is ~1321× faster and plain decode ~187× faster; cold first-prompt
+    is ~261× faster. The plain decode is bounded by dense/lm_head/expert
+    weight reads (~5.6 GB/token at measured ~600 GB/s) plus per-token expert
+    cache misses (~400 MB at ~68 GB/s host-bank fill, ~5.7 ms); the preview
+    model card's default `fp8-paged-dflash2` preset specifies `draft_depth=7`,
+    so its 100–200 tok/s decode figure corresponds to the deferred DFlash2
+    speculative path, not this non-draft benchmark.

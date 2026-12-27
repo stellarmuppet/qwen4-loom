@@ -361,11 +361,11 @@ LOOM_DEVICE PleMatrix4 qwen4_ple_taps(
 
 static loom::kernel::configuration configure_ple_gate_normalize_proxy() {
   Index tokens = flash_next_token_count;
-  Index streams{4};
-  Index tasks = tokens * streams;
-  Index groups = loom::index::min(tasks, Index{1024});
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
-          {1u, 1u, 1u}};
+  Index workers = loom::index::min(loom::index::max(tokens, Index{1}),
+                                   Index{64});
+  return {{loom::index::cast<unsigned>(workers),
+           loom::index::cast<unsigned>(Index{4}), 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_ple_gate_normalize_proxy),

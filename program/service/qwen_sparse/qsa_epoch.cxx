@@ -24,8 +24,9 @@ static loom::kernel::configuration configure_epoch_enabled(bool neural_enabled) 
 static loom::kernel::configuration configure_epoch_queries(bool neural_enabled,
                                                            Index head_capacity) {
   (void)head_capacity;
-  Index groups = neural_enabled ? Index{1} : Index{0};
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u}, {1u, 1u, 1u}};
+  Index groups = neural_enabled ? Index{64} : Index{0};
+  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 static loom::kernel::configuration configure_epoch_active(Index active) {
@@ -33,7 +34,14 @@ static loom::kernel::configuration configure_epoch_active(Index active) {
   return {{loom::index::cast<unsigned>(groups), 1u, 1u}, {1u, 1u, 1u}};
 }
 
-[[loom::kernel(configure_epoch_enabled),
+static loom::kernel::configuration configure_epoch_append_kv(
+    bool neural_enabled) {
+  Index groups = neural_enabled ? Index{64} : Index{0};
+  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
+}
+
+[[loom::kernel(configure_epoch_append_kv),
   loom::symbol("qsa_epoch_append_kv")]]
 void qsa_epoch_append_kv(Offset key_origin, Offset value_origin, Bytes span,
                          Bytes mapping, Bytes rows, Bytes keys, Bytes values,
@@ -42,7 +50,7 @@ void qsa_epoch_append_kv(Offset key_origin, Offset value_origin, Bytes span,
                       values, weight, arena);
 }
 
-[[loom::kernel(configure_epoch_enabled),
+[[loom::kernel(configure_epoch_append_kv),
   loom::symbol("qsa_epoch_append_kv_mixed")]]
 void qsa_epoch_append_kv_mixed(Index source_capacity, Index origin_capacity,
                                Bytes inputs, Bytes origins, Offset key_origin,
@@ -54,7 +62,7 @@ void qsa_epoch_append_kv_mixed(Index source_capacity, Index origin_capacity,
                             values, weight, arena);
 }
 
-[[loom::kernel(configure_epoch_enabled),
+[[loom::kernel(configure_epoch_append_kv),
   loom::symbol("qsa_epoch_append_kv_remapped")]]
 void qsa_epoch_append_kv_remapped(Index source_capacity, Index origin_capacity,
                                   Bytes inputs, Bytes origins, Offset key_origin,
@@ -107,14 +115,20 @@ void qsa_epoch_prepare_blocks_remapped(
                                     working);
 }
 
-[[loom::kernel(configure_epoch_enabled),
+static loom::kernel::configuration configure_epoch_publish(bool neural_enabled) {
+  Index groups = neural_enabled ? Index{1} : Index{0};
+  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
+}
+
+[[loom::kernel(configure_epoch_publish),
   loom::symbol("qsa_epoch_publish_tail")]]
 void qsa_epoch_publish_tail(Offset tail_origin, Bytes epoch, Bytes rows,
                             Bytes raw, Bytes arena) {
   qsa_publish_tail_apply(tail_origin, epoch, rows, raw, arena);
 }
 
-[[loom::kernel(configure_epoch_enabled),
+[[loom::kernel(configure_epoch_publish),
   loom::symbol("qsa_epoch_publish_coordinates_text")]]
 void qsa_epoch_publish_coordinates_text(
     Index source_capacity, Index origin_capacity, Offset coordinate_origin,
@@ -125,7 +139,7 @@ void qsa_epoch_publish_coordinates_text(
                                 epoch, rows, raw, arena);
 }
 
-[[loom::kernel(configure_epoch_enabled),
+[[loom::kernel(configure_epoch_publish),
   loom::symbol("qsa_epoch_publish_coordinates_mixed")]]
 void qsa_epoch_publish_coordinates_mixed(
     Index source_capacity, Index origin_capacity, Offset coordinate_origin,
@@ -136,7 +150,7 @@ void qsa_epoch_publish_coordinates_mixed(
       tail_origin, epoch, rows, raw, arena);
 }
 
-[[loom::kernel(configure_epoch_enabled),
+[[loom::kernel(configure_epoch_publish),
   loom::symbol("qsa_epoch_publish_coordinates_remapped")]]
 void qsa_epoch_publish_coordinates_remapped(
     Index source_capacity, Index origin_capacity, Offset coordinate_origin,
@@ -217,7 +231,19 @@ void qsa_epoch_merge_cohorts(Bytes epoch, Bytes selected, Bytes cohorts) {
   qsa_merge_cohorts_apply(epoch, selected, cohorts);
 }
 
-[[loom::kernel(configure_epoch_active),
+static loom::kernel::configuration configure_qsa_cohort_attention(
+    Index cohort_tokens) {
+  QwenDimensions dims = qwen_dimensions();
+  Index heads = dims.query_heads;
+  Index workers = qsa_cohort_attention_workers(cohort_tokens);
+  unsigned lane_width = loom::target::subgroup::size();
+  bool active = workers > Index{0};
+  unsigned grid_x = active ? loom::index::cast<unsigned>(heads) : 0u;
+  unsigned grid_y = active ? loom::index::cast<unsigned>(workers) : 0u;
+  return {{grid_x, grid_y, 1u}, {lane_width, 1u, 1u}};
+}
+
+[[loom::kernel(configure_qsa_cohort_attention),
   loom::symbol("qsa_epoch_cohort_attention")]]
 void qsa_epoch_cohort_attention(Offset key_origin, Offset value_origin,
                                 Bytes epoch, Bytes rows, Bytes queries,

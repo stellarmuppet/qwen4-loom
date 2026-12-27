@@ -4,15 +4,14 @@
 // Four-stream hyper-connection mixing for Qwen4: grouped centered RMSNorm,
 // low-rank down projection with quarter-scaled SiLU, sigmoid up mixing over
 // four streams, block injection with quarter-scaled 2*sigmoid, and stream
-// combine kernels.  The portable schedules below preserve the numerical
-// contract in docs/porting-notes.md (F32 accumulation, BF16 publication at
-// the contract rounding points) while keeping the exported Loom kernel names
-// and launch signatures of the preview program.
+// combine kernels.  Vectorized 8-channel lane schedules run on GPU targets;
+// the same loops reduce to one lane on the CPU task target.
 
 #include "../service.h"
 
 #include <loomcxx/kernel.h>
 #include <loomcxx/pipeline.h>
+#include <loomcxx/target.h>
 #include <loomcxx/view.h>
 
 #include <stdfloat>
@@ -21,18 +20,12 @@ using Index = loom::type::index;
 using Offset = loom::type::offset;
 using Bytes = loom::type::buffer<unsigned char>;
 using ConstBytes = loom::type::buffer<const unsigned char>;
-using Float = float;
-using BFloat = std::bfloat16_t;
 
 static constexpr long long kHcHidden = 2048;
 static constexpr long long kHcStreams = 4;
 static constexpr long long kHcChannels = 8192;
 static constexpr long long kHcRank = 256;
-static constexpr long long kHcThreads = 1;
-static constexpr long long kHcGroupCap = 1024;
 
-// The contract rounds linear outputs to BF16 before the activation and rounds
-// the activation result back to BF16 (see qwen4_oracle hyperconnection).
 static LOOM_INLINE float hc_bf16_round(float value) {
   BFloat packed = static_cast<BFloat>(value);
   return static_cast<float>(packed);
@@ -44,32 +37,171 @@ static LOOM_INLINE float hc_sigmoid(float value) {
   return 1.0f / (1.0f + exponential);
 }
 
-static LOOM_INLINE Index hc_groups(Index tasks) {
-  Index one{1};
-  Index bounded = loom::index::min(loom::index::max(tasks, one),
-                                   Index{kHcGroupCap});
-  return bounded;
+// --- Cohort dot helpers -------------------------------------------------
+
+struct HcBatch4 {
+  float v0;
+  float v1;
+  float v2;
+  float v3;
+};
+
+[[loom::inline]]
+static HcBatch4 hc_dot4_bf16(Index width, Index row, Index first, Index end,
+                             ConstBytes input, ConstBytes weight, Index input_rows,
+                             Index lane, Index lane_width) {
+  loom::assume(loom::predicate::ge(first, 0));
+  loom::assume(loom::predicate::ge(end, 1));
+  loom::assume(loom::predicate::lt(first, end));
+  Index last = end - Index{1};
+  Index t0 = first;
+  Index t1 = loom::index::min(first + Index{1}, last);
+  Index t2 = loom::index::min(first + Index{2}, last);
+  Index t3 = loom::index::min(first + Index{3}, last);
+  loom::assume(loom::predicate::ge(last, 0) && loom::predicate::lt(last, end));
+  loom::assume(loom::predicate::ge(t0, 0) && loom::predicate::lt(t0, end));
+  loom::assume(loom::predicate::ge(t1, 0) && loom::predicate::lt(t1, end));
+  loom::assume(loom::predicate::ge(t2, 0) && loom::predicate::lt(t2, end));
+  loom::assume(loom::predicate::ge(t3, 0) && loom::predicate::lt(t3, end));
+  auto input_bf16 = loom::buffer::cast<const BFloat>(input);
+  auto input_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      input_bf16, Offset{0}, loom::type::indices{input_rows, width});
+  loom::assume(loom::predicate::ge(row, 0));
+  auto weight_bf16 = loom::buffer::cast<const BFloat>(weight);
+  auto weight_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      weight_bf16, Offset{0}, loom::type::indices{row + Index{1}, width});
+  Index chunks = width / (lane_width * Index{8});
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  loom::assume(loom::predicate::ge(lane_width, 1));
+  Float4 zero = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+  if (first + Index{1} >= end) {
+    Float4 a0 = zero;
+    for (Index k = Index{0}; k < chunks; k = k + Index{1}) {
+      Index col = k * (lane_width * Index{8}) + lane * Index{8};
+      loom::assume(loom::predicate::ge(col, 0));
+      BFloat8 wv = loom::vector::load<BFloat8>(
+          weight_view, loom::type::indices{row, col});
+      BFloat8 x0 = loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t0, col});
+      a0 = loom::vector::dot2f(x0, wv, a0);
+    }
+    return {loom::vector::reduce::addf(a0, 0.0f), 0.0f, 0.0f, 0.0f};
+  }
+  Float4 a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+  for (Index k = Index{0}; k < chunks; k = k + Index{1}) {
+    Index col = k * (lane_width * Index{8}) + lane * Index{8};
+    loom::assume(loom::predicate::ge(col, 0));
+    BFloat8 wv = loom::vector::load<BFloat8>(
+        weight_view, loom::type::indices{row, col});
+    BFloat8 x0 = loom::vector::load<BFloat8>(
+        input_view, loom::type::indices{t0, col});
+    a0 = loom::vector::dot2f(x0, wv, a0);
+    if (first + Index{1} < end) {
+      BFloat8 x1 = loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t1, col});
+      a1 = loom::vector::dot2f(x1, wv, a1);
+    }
+    if (first + Index{2} < end) {
+      BFloat8 x2 = loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t2, col});
+      a2 = loom::vector::dot2f(x2, wv, a2);
+    }
+    if (first + Index{3} < end) {
+      BFloat8 x3 = loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t3, col});
+      a3 = loom::vector::dot2f(x3, wv, a3);
+    }
+  }
+  return {loom::vector::reduce::addf(a0, 0.0f),
+          loom::vector::reduce::addf(a1, 0.0f),
+          loom::vector::reduce::addf(a2, 0.0f),
+          loom::vector::reduce::addf(a3, 0.0f)};
 }
 
-// Single-invocation workgroups keep the portable path buildable and runnable
-// on the scalar CPU task target, which has no workitem-id contract.
-static LOOM_INLINE Index hc_global_task() {
-  return static_cast<Index>(loom::kernel::workgroup::id.x);
-}
-
-static LOOM_INLINE Index hc_global_stride() {
-  return static_cast<Index>(loom::kernel::workgroup::count.x);
+[[loom::inline]]
+static HcBatch4 hc_dot4_f32(Index width, Index row, Index first, Index end,
+                            ConstBytes input, ConstBytes weight, Index input_rows,
+                            Index lane, Index lane_width) {
+  loom::assume(loom::predicate::ge(first, 0));
+  loom::assume(loom::predicate::ge(end, 1));
+  loom::assume(loom::predicate::lt(first, end));
+  Index last = end - Index{1};
+  Index t0 = first;
+  Index t1 = loom::index::min(first + Index{1}, last);
+  Index t2 = loom::index::min(first + Index{2}, last);
+  Index t3 = loom::index::min(first + Index{3}, last);
+  loom::assume(loom::predicate::ge(last, 0) && loom::predicate::lt(last, end));
+  loom::assume(loom::predicate::ge(t0, 0) && loom::predicate::lt(t0, end));
+  loom::assume(loom::predicate::ge(t1, 0) && loom::predicate::lt(t1, end));
+  loom::assume(loom::predicate::ge(t2, 0) && loom::predicate::lt(t2, end));
+  loom::assume(loom::predicate::ge(t3, 0) && loom::predicate::lt(t3, end));
+  auto input_bf16 = loom::buffer::cast<const BFloat>(input);
+  auto input_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      input_bf16, Offset{0}, loom::type::indices{input_rows, width});
+  loom::assume(loom::predicate::ge(row, 0));
+  auto weight_f32 = loom::buffer::cast<const float>(weight);
+  auto weight_view = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      weight_f32, Offset{0}, loom::type::indices{row + Index{1}, width});
+  Index chunks = width / (lane_width * Index{8});
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  loom::assume(loom::predicate::ge(lane_width, 1));
+  Float8 zero = Float8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  if (first + Index{1} >= end) {
+    Float8 a0 = zero;
+    for (Index k = Index{0}; k < chunks; k = k + Index{1}) {
+      Index col = k * (lane_width * Index{8}) + lane * Index{8};
+      loom::assume(loom::predicate::ge(col, 0));
+      Float8 wv = loom::vector::load<Float8>(
+          weight_view, loom::type::indices{row, col});
+      Float8 x0 = loom::convert<Float8>(loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t0, col}));
+      a0 = loom::vector::fmaf(x0, wv, a0);
+    }
+    return {loom::vector::reduce::addf(a0, 0.0f), 0.0f, 0.0f, 0.0f};
+  }
+  Float8 a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+  for (Index k = Index{0}; k < chunks; k = k + Index{1}) {
+    Index col = k * (lane_width * Index{8}) + lane * Index{8};
+    loom::assume(loom::predicate::ge(col, 0));
+    Float8 wv = loom::vector::load<Float8>(
+        weight_view, loom::type::indices{row, col});
+    Float8 x0 = loom::convert<Float8>(loom::vector::load<BFloat8>(
+        input_view, loom::type::indices{t0, col}));
+    a0 = loom::vector::fmaf(x0, wv, a0);
+    if (first + Index{1} < end) {
+      Float8 x1 = loom::convert<Float8>(loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t1, col}));
+      a1 = loom::vector::fmaf(x1, wv, a1);
+    }
+    if (first + Index{2} < end) {
+      Float8 x2 = loom::convert<Float8>(loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t2, col}));
+      a2 = loom::vector::fmaf(x2, wv, a2);
+    }
+    if (first + Index{3} < end) {
+      Float8 x3 = loom::convert<Float8>(loom::vector::load<BFloat8>(
+          input_view, loom::type::indices{t3, col}));
+      a3 = loom::vector::fmaf(x3, wv, a3);
+    }
+  }
+  return {loom::vector::reduce::addf(a0, 0.0f),
+          loom::vector::reduce::addf(a1, 0.0f),
+          loom::vector::reduce::addf(a2, 0.0f),
+          loom::vector::reduce::addf(a3, 0.0f)};
 }
 
 // --- Normalization -------------------------------------------------------
 
 static loom::kernel::configuration configure_hc_normalize(bool neural_enabled,
                                                          Index row_capacity) {
-  Index tasks = row_capacity * Index{kHcStreams};
-  Index groups = hc_groups(tasks);
-  Index active = neural_enabled ? groups : Index{0};
-  return {{loom::index::cast<unsigned>(active), 1u, 1u},
-          {1u, 1u, 1u}};
+  Index capped = loom::index::max(row_capacity, Index{1});
+  Index workers = loom::index::min(capped, Index{64});
+  Index active = neural_enabled ? workers : Index{0};
+  return {{loom::index::cast<unsigned>(active),
+           loom::index::cast<unsigned>(Index{kHcStreams}), 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_hc_normalize), loom::symbol("hc_normalize")]]
@@ -79,55 +211,74 @@ void hc_normalize(Index capacity_argument, Bytes span_arg,
   Index capacity = capacity_argument;
   loom::assume(loom::predicate::range(capacity, 1, 32768));
   Index end = read_epoch_token_count(span_arg, capacity);
+  Bytes span = loom::buffer::assume::noalias(span_arg);
+  ConstBytes residual_arg_n = loom::buffer::assume::noalias(residual_arg);
+  ConstBytes gamma_arg_n = loom::buffer::assume::noalias(gamma_arg);
+  Bytes normalized_arg_n = loom::buffer::assume::noalias(normalized_arg);
+  (void)span;
   auto residual = loom::buffer::view<loom::type::dynamic, 4, kHcHidden>(
-      loom::buffer::cast<const BFloat>(residual_arg),
+      loom::buffer::cast<const BFloat>(residual_arg_n),
       loom::type::indices{capacity});
   auto gamma = loom::buffer::view<kHcStreams, kHcHidden>(
-      loom::buffer::cast<const float>(gamma_arg), {});
+      loom::buffer::cast<const float>(gamma_arg_n), {});
   auto output = loom::buffer::view<loom::type::dynamic, 4, kHcHidden>(
-      loom::buffer::cast<BFloat>(normalized_arg),
+      loom::buffer::cast<BFloat>(normalized_arg_n),
       loom::type::indices{capacity});
-  Index total = end * Index{kHcStreams};
-  Index stride = hc_global_stride();
-  for (Index task = hc_global_task(); task < total; task = task + stride) {
-    loom::assume(loom::predicate::range(task, 0, total));
-    Index token = task / Index{kHcStreams};
-    Index stream = task % Index{kHcStreams};
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index stream = static_cast<Index>(loom::kernel::workgroup::id.y);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
+  Index chunks = Index{256};
+  loom::assume(loom::predicate::ge(stream, 0) &&
+               loom::predicate::lt(stream, Index{kHcStreams}));
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  for (Index token = worker; token < end; token = token + workers) {
     loom::assume(loom::predicate::ge(token, 0) &&
                  loom::predicate::lt(token, capacity));
-    loom::assume(loom::predicate::ge(stream, 0) &&
-                 loom::predicate::lt(stream, Index{kHcStreams}));
-    float sum = 0.0f;
-    for (Index channel = Index{0}; channel < Index{kHcHidden};
-         channel = channel + Index{1}) {
-      float value = static_cast<float>(
-          loom::view::load(residual, token, stream, channel));
-      sum = sum + value * value;
+    Float8 sum_vec = Float8{0.0f, 0.0f, 0.0f, 0.0f,
+                            0.0f, 0.0f, 0.0f, 0.0f};
+    for (Index chunk = lane; chunk < chunks; chunk = chunk + lane_width) {
+      Index channel = chunk * Index{8};
+      loom::assume(loom::predicate::ge(channel, 0) &&
+                   loom::predicate::le(channel, Index{kHcHidden - 8}));
+      BFloat8 stored = loom::vector::load<BFloat8>(
+          residual, loom::type::indices{token, stream, channel});
+      Float8 values = loom::convert<Float8>(stored);
+      sum_vec = loom::vector::fmaf(values, values, sum_vec);
     }
+    float local = loom::vector::reduce::addf(sum_vec, 0.0f);
+    float sum = loom::template_apply<qwen4_reduce_sum>(local);
     float inv_width = 1.0f / static_cast<float>(kHcHidden);
     float epsilon = 9.9999999999999995e-07f;
-    float variance = sum * inv_width + epsilon;
-    float inverse = loom::scalar::rsqrtf(variance);
-    for (Index channel = Index{0}; channel < Index{kHcHidden};
-         channel = channel + Index{1}) {
-      float value = static_cast<float>(
-          loom::view::load(residual, token, stream, channel));
-      float scale = loom::view::load(gamma, stream, channel);
-      float normalized_value = value * inverse * scale;
-      loom::view::store(static_cast<BFloat>(normalized_value), output, token,
-                        stream, channel);
+    float inverse = loom::scalar::rsqrtf(sum * inv_width + epsilon);
+    Float8 inverse_vec = inverse;
+    for (Index chunk = lane; chunk < chunks; chunk = chunk + lane_width) {
+      Index channel = chunk * Index{8};
+      loom::assume(loom::predicate::ge(channel, 0) &&
+                   loom::predicate::le(channel, Index{kHcHidden - 8}));
+      BFloat8 stored = loom::vector::load<BFloat8>(
+          residual, loom::type::indices{token, stream, channel});
+      Float8 values = loom::convert<Float8>(stored);
+      Float8 scales = loom::vector::load<Float8>(
+          gamma, loom::type::indices{stream, channel});
+      Float8 normalized = (values * inverse_vec) * scales;
+      BFloat8 packed = loom::convert<BFloat8>(normalized);
+      loom::vector::store(
+          packed, output, loom::type::indices{token, stream, channel});
     }
   }
-  (void)span_arg;
 }
 
 // --- Low-rank down projection -------------------------------------------
 
 static loom::kernel::configuration configure_hc_down(Index active_rows) {
-  Index tasks = active_rows * Index{kHcRank};
-  Index groups = hc_groups(tasks);
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
-          {1u, 1u, 1u}};
+  (void)active_rows;
+  Index workers = Index{4};
+  return {{loom::index::cast<unsigned>(Index{kHcRank}),
+           loom::index::cast<unsigned>(workers), 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_hc_down), loom::symbol("hc_down")]]
@@ -135,45 +286,71 @@ void hc_down(Index capacity, Bytes epoch_arg, ConstBytes input_arg,
              ConstBytes weight_arg, Bytes output_arg) {
   loom::assume(loom::predicate::range(capacity, 1, 32768));
   Index end = read_epoch_token_count(epoch_arg, capacity);
-  auto input = loom::buffer::view<loom::type::dynamic, kHcChannels>(
-      loom::buffer::cast<const BFloat>(input_arg),
-      loom::type::indices{capacity});
-  auto weight = loom::buffer::view<kHcRank, kHcChannels>(
-      loom::buffer::cast<const BFloat>(weight_arg), {});
   auto output = loom::buffer::view<loom::type::dynamic, kHcRank>(
-      loom::buffer::cast<BFloat>(output_arg), loom::type::indices{capacity});
-  Index total = end * Index{kHcRank};
-  Index stride = hc_global_stride();
-  for (Index task = hc_global_task(); task < total; task = task + stride) {
-    loom::assume(loom::predicate::range(task, 0, total));
-    Index token = task / Index{kHcRank};
-    Index row = task % Index{kHcRank};
-    loom::assume(loom::predicate::ge(token, 0) &&
-                 loom::predicate::lt(token, capacity));
-    loom::assume(loom::predicate::ge(row, 0) &&
-                 loom::predicate::lt(row, Index{kHcRank}));
-    float sum = 0.0f;
-    for (Index channel = Index{0}; channel < Index{kHcChannels};
-         channel = channel + Index{1}) {
-      float x = static_cast<float>(loom::view::load(input, token, channel));
-      float w = static_cast<float>(loom::view::load(weight, row, channel));
-      sum = sum + x * w;
+      loom::buffer::cast<BFloat>(output_arg),
+      loom::type::indices{capacity});
+  Index row = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.y);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.y);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
+  loom::assume(loom::predicate::ge(row, 0) &&
+               loom::predicate::lt(row, Index{kHcRank}));
+  for (Index first = worker * Index{4}; first < end;
+       first = first + workers * Index{4}) {
+    loom::assume(loom::predicate::ge(first, 0) &&
+                 loom::predicate::lt(first, capacity));
+    HcBatch4 p = hc_dot4_bf16(Index{kHcChannels}, row, first, end, input_arg,
+                              weight_arg, capacity, lane, lane_width);
+    float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+    float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (first + Index{1} < end) {
+      s1 = loom::template_apply<qwen4_reduce_sum>(p.v1);
+      if (first + Index{2} < end) {
+        s2 = loom::template_apply<qwen4_reduce_sum>(p.v2);
+        if (first + Index{3} < end) {
+          s3 = loom::template_apply<qwen4_reduce_sum>(p.v3);
+        }
+      }
     }
-    float scaled = sum * 0.25f;
-    float rounded = hc_bf16_round(scaled);
-    float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
-    loom::view::store(static_cast<BFloat>(activated), output, token, row);
+    if (lane == Index{0}) {
+      if (first < end) {
+        float rounded = hc_bf16_round(s0 * 0.25f);
+        float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
+        loom::assume(loom::predicate::ge(first, 0) &&
+                     loom::predicate::lt(first, capacity));
+        loom::view::store(static_cast<BFloat>(activated), output, first, row);
+      }
+      if (first + Index{1} < end) {
+        float rounded = hc_bf16_round(s1 * 0.25f);
+        float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
+        loom::view::store(static_cast<BFloat>(activated), output,
+                          first + Index{1}, row);
+      }
+      if (first + Index{2} < end) {
+        float rounded = hc_bf16_round(s2 * 0.25f);
+        float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
+        loom::view::store(static_cast<BFloat>(activated), output,
+                          first + Index{2}, row);
+      }
+      if (first + Index{3} < end) {
+        float rounded = hc_bf16_round(s3 * 0.25f);
+        float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
+        loom::view::store(static_cast<BFloat>(activated), output,
+                          first + Index{3}, row);
+      }
+    }
   }
 }
 
 // --- Down projection with block injection -------------------------------
 
 static loom::kernel::configuration configure_hc_down_inject(Index active_rows) {
-  Index rows = Index{kHcRank + kHcStreams};
-  Index tasks = active_rows * rows;
-  Index groups = hc_groups(tasks);
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
-          {1u, 1u, 1u}};
+  (void)active_rows;
+  Index workers = Index{4};
+  return {{loom::index::cast<unsigned>(Index{kHcRank + kHcStreams}),
+           loom::index::cast<unsigned>(workers), 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 static LOOM_INLINE void hc_down_inject_body(bool packed_injection,
@@ -185,67 +362,102 @@ static LOOM_INLINE void hc_down_inject_body(bool packed_injection,
                                             Bytes injection_arg) {
   Index tokens = flash_next_token_count;
   Index end = read_epoch_token_count(span_arg, tokens);
-  auto normalized = loom::buffer::view<loom::type::dynamic, kHcChannels>(
-      loom::buffer::cast<const BFloat>(normalized_arg),
-      loom::type::indices{tokens});
-  auto down = loom::buffer::view<kHcRank, kHcChannels>(
-      loom::buffer::cast<const BFloat>(down_weight_arg), {});
-  auto injection_weight_bf16 = loom::buffer::view<kHcStreams, kHcChannels>(
-      loom::buffer::cast<const BFloat>(injection_weight_arg), {});
-  auto injection_weight_f32 = loom::buffer::view<kHcStreams, kHcChannels>(
-      loom::buffer::cast<const float>(injection_weight_arg), {});
   auto lowrank = loom::buffer::view<loom::type::dynamic, kHcRank>(
       loom::buffer::cast<BFloat>(lowrank_arg), loom::type::indices{tokens});
   auto injection = loom::buffer::view<loom::type::dynamic, kHcStreams>(
       loom::buffer::cast<float>(injection_arg), loom::type::indices{tokens});
-  Index rows = Index{kHcRank + kHcStreams};
-  Index total = end * rows;
-  Index stride = hc_global_stride();
-  for (Index task = hc_global_task(); task < total; task = task + stride) {
-    loom::assume(loom::predicate::range(task, 0, total));
-    Index token = task / rows;
-    Index row = task % rows;
-    loom::assume(loom::predicate::ge(token, 0) &&
-                 loom::predicate::lt(token, tokens));
-    loom::assume(loom::predicate::ge(row, 0) &&
-                 loom::predicate::lt(row, rows));
-    float sum = 0.0f;
-    if (row < Index{kHcRank}) {
-      for (Index channel = Index{0}; channel < Index{kHcChannels};
-           channel = channel + Index{1}) {
-        float x = static_cast<float>(
-            loom::view::load(normalized, token, channel));
-        float w = static_cast<float>(loom::view::load(down, row, channel));
-        sum = sum + x * w;
-      }
-      float rounded = hc_bf16_round(sum * 0.25f);
-      float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
-      loom::view::store(static_cast<BFloat>(activated), lowrank, token, row);
+  Index row = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.y);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.y);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
+  bool projection = row < Index{kHcRank};
+  Index injection_row = row - Index{kHcRank};
+  loom::assume(loom::predicate::ge(row, 0) &&
+               loom::predicate::lt(row, Index{kHcRank + kHcStreams}));
+  if (projection) {
+    loom::assume(loom::predicate::lt(row, Index{kHcRank}));
+  } else {
+    loom::assume(loom::predicate::ge(injection_row, 0) &&
+                 loom::predicate::lt(injection_row, Index{kHcStreams}));
+  }
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  for (Index first = worker * Index{4}; first < end;
+       first = first + workers * Index{4}) {
+    loom::assume(loom::predicate::ge(first, 0) &&
+                 loom::predicate::lt(first, tokens));
+    HcBatch4 p;
+    if (projection) {
+      p = hc_dot4_bf16(Index{kHcChannels}, row, first, end, normalized_arg,
+                       down_weight_arg, tokens, lane, lane_width);
+    } else if (packed_injection) {
+      p = hc_dot4_bf16(Index{kHcChannels}, injection_row, first, end,
+                       normalized_arg, injection_weight_arg, tokens, lane,
+                       lane_width);
     } else {
-      Index injection_row = row - Index{kHcRank};
-      if (packed_injection) {
-        for (Index channel = Index{0}; channel < Index{kHcChannels};
-             channel = channel + Index{1}) {
-          float x = static_cast<float>(
-              loom::view::load(normalized, token, channel));
-          float w = static_cast<float>(loom::view::load(
-              injection_weight_bf16, injection_row, channel));
-          sum = sum + x * w;
-        }
-      } else {
-        for (Index channel = Index{0}; channel < Index{kHcChannels};
-             channel = channel + Index{1}) {
-          float x = static_cast<float>(
-              loom::view::load(normalized, token, channel));
-          float w = loom::view::load(injection_weight_f32, injection_row,
-                                     channel);
-          sum = sum + x * w;
+      p = hc_dot4_f32(Index{kHcChannels}, injection_row, first, end,
+                      normalized_arg, injection_weight_arg, tokens, lane,
+                      lane_width);
+    }
+    float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+    float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (first + Index{1} < end) {
+      s1 = loom::template_apply<qwen4_reduce_sum>(p.v1);
+      if (first + Index{2} < end) {
+        s2 = loom::template_apply<qwen4_reduce_sum>(p.v2);
+        if (first + Index{3} < end) {
+          s3 = loom::template_apply<qwen4_reduce_sum>(p.v3);
         }
       }
-      float rounded = hc_bf16_round(sum * 0.25f);
-      float gate = 2.0f * hc_sigmoid(rounded);
-      gate = hc_bf16_round(gate);
-      loom::view::store(gate, injection, token, injection_row);
+    }
+    if (lane == Index{0}) {
+      if (first < end) {
+        float rounded = hc_bf16_round(s0 * 0.25f);
+        if (projection) {
+          float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
+          loom::view::store(static_cast<BFloat>(activated), lowrank, first, row);
+        } else {
+          float gate = hc_bf16_round(2.0f * hc_sigmoid(rounded));
+          loom::view::store(gate, injection, first, injection_row);
+        }
+      }
+      if (first + Index{1} < end) {
+        float rounded = hc_bf16_round(s1 * 0.25f);
+        if (projection) {
+          float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
+          loom::view::store(static_cast<BFloat>(activated), lowrank,
+                            first + Index{1}, row);
+        } else {
+          float gate = hc_bf16_round(2.0f * hc_sigmoid(rounded));
+          loom::view::store(gate, injection,
+                            first + Index{1}, injection_row);
+        }
+      }
+      if (first + Index{2} < end) {
+        float rounded = hc_bf16_round(s2 * 0.25f);
+        if (projection) {
+          float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
+          loom::view::store(static_cast<BFloat>(activated), lowrank,
+                            first + Index{2}, row);
+        } else {
+          float gate = hc_bf16_round(2.0f * hc_sigmoid(rounded));
+          loom::view::store(gate, injection,
+                            first + Index{2}, injection_row);
+        }
+      }
+      if (first + Index{3} < end) {
+        float rounded = hc_bf16_round(s3 * 0.25f);
+        if (projection) {
+          float activated = rounded / (1.0f + loom::scalar::expf(-rounded));
+          loom::view::store(static_cast<BFloat>(activated), lowrank,
+                            first + Index{3}, row);
+        } else {
+          float gate = hc_bf16_round(2.0f * hc_sigmoid(rounded));
+          loom::view::store(gate, injection,
+                            first + Index{3}, injection_row);
+        }
+      }
     }
   }
 }
@@ -276,12 +488,11 @@ void hc_down_inject_packed(Bytes span_arg, ConstBytes normalized_arg,
 
 static loom::kernel::configuration configure_hc_inject_only(
     bool neural_enabled) {
-  Index tokens = flash_next_token_count;
-  Index tasks = tokens * Index{kHcStreams};
-  Index groups = hc_groups(tasks);
-  Index active = neural_enabled ? groups : Index{0};
-  return {{loom::index::cast<unsigned>(active), 1u, 1u},
-          {1u, 1u, 1u}};
+  Index workers = Index{4};
+  Index active = neural_enabled ? workers : Index{0};
+  return {{loom::index::cast<unsigned>(Index{kHcStreams}),
+           loom::index::cast<unsigned>(active), 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 static LOOM_INLINE void hc_inject_only_body(bool packed_injection,
@@ -291,48 +502,65 @@ static LOOM_INLINE void hc_inject_only_body(bool packed_injection,
                                             Bytes injection_arg) {
   Index tokens = flash_next_token_count;
   Index end = read_epoch_token_count(span_arg, tokens);
-  auto normalized = loom::buffer::view<loom::type::dynamic, kHcChannels>(
-      loom::buffer::cast<const BFloat>(normalized_arg),
-      loom::type::indices{tokens});
-  auto injection_weight_bf16 = loom::buffer::view<kHcStreams, kHcChannels>(
-      loom::buffer::cast<const BFloat>(injection_weight_arg), {});
-  auto injection_weight_f32 = loom::buffer::view<kHcStreams, kHcChannels>(
-      loom::buffer::cast<const float>(injection_weight_arg), {});
   auto injection = loom::buffer::view<loom::type::dynamic, kHcStreams>(
       loom::buffer::cast<float>(injection_arg), loom::type::indices{tokens});
-  Index total = end * Index{kHcStreams};
-  Index stride = hc_global_stride();
-  for (Index task = hc_global_task(); task < total; task = task + stride) {
-    loom::assume(loom::predicate::range(task, 0, total));
-    Index token = task / Index{kHcStreams};
-    Index row = task % Index{kHcStreams};
-    loom::assume(loom::predicate::ge(token, 0) &&
-                 loom::predicate::lt(token, tokens));
-    loom::assume(loom::predicate::ge(row, 0) &&
-                 loom::predicate::lt(row, Index{kHcStreams}));
-    float sum = 0.0f;
+  Index row = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.y);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.y);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
+  loom::assume(loom::predicate::ge(row, 0) &&
+               loom::predicate::lt(row, Index{kHcStreams}));
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  for (Index first = worker * Index{4}; first < end;
+       first = first + workers * Index{4}) {
+    loom::assume(loom::predicate::ge(first, 0) &&
+                 loom::predicate::lt(first, tokens));
+    HcBatch4 p;
     if (packed_injection) {
-      for (Index channel = Index{0}; channel < Index{kHcChannels};
-           channel = channel + Index{1}) {
-        float x = static_cast<float>(
-            loom::view::load(normalized, token, channel));
-        float w = static_cast<float>(loom::view::load(
-            injection_weight_bf16, row, channel));
-        sum = sum + x * w;
-      }
+      p = hc_dot4_bf16(Index{kHcChannels}, row, first, end, normalized_arg,
+                       injection_weight_arg, tokens, lane, lane_width);
     } else {
-      for (Index channel = Index{0}; channel < Index{kHcChannels};
-           channel = channel + Index{1}) {
-        float x = static_cast<float>(
-            loom::view::load(normalized, token, channel));
-        float w = loom::view::load(injection_weight_f32, row, channel);
-        sum = sum + x * w;
+      p = hc_dot4_f32(Index{kHcChannels}, row, first, end, normalized_arg,
+                      injection_weight_arg, tokens, lane, lane_width);
+    }
+    float s0 = loom::template_apply<qwen4_reduce_sum>(p.v0);
+    float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (first + Index{1} < end) {
+      s1 = loom::template_apply<qwen4_reduce_sum>(p.v1);
+      if (first + Index{2} < end) {
+        s2 = loom::template_apply<qwen4_reduce_sum>(p.v2);
+        if (first + Index{3} < end) {
+          s3 = loom::template_apply<qwen4_reduce_sum>(p.v3);
+        }
       }
     }
-    float rounded = hc_bf16_round(sum * 0.25f);
-    float gate = 2.0f * hc_sigmoid(rounded);
-    gate = hc_bf16_round(gate);
-    loom::view::store(gate, injection, token, row);
+    if (lane == Index{0}) {
+      if (first < end) {
+        float rounded = hc_bf16_round(s0 * 0.25f);
+        float gate = hc_bf16_round(2.0f * hc_sigmoid(rounded));
+        loom::view::store(gate, injection, first, row);
+      }
+      if (first + Index{1} < end) {
+        float rounded = hc_bf16_round(s1 * 0.25f);
+        float gate = hc_bf16_round(2.0f * hc_sigmoid(rounded));
+        loom::view::store(gate, injection,
+                          first + Index{1}, row);
+      }
+      if (first + Index{2} < end) {
+        float rounded = hc_bf16_round(s2 * 0.25f);
+        float gate = hc_bf16_round(2.0f * hc_sigmoid(rounded));
+        loom::view::store(gate, injection,
+                          first + Index{2}, row);
+      }
+      if (first + Index{3} < end) {
+        float rounded = hc_bf16_round(s3 * 0.25f);
+        float gate = hc_bf16_round(2.0f * hc_sigmoid(rounded));
+        loom::view::store(gate, injection,
+                          first + Index{3}, row);
+      }
+    }
   }
 }
 
@@ -380,48 +608,127 @@ static LOOM_INLINE void hc_up_mix_body(Index capacity_argument, Bytes span_arg,
       loom::buffer::cast<const BFloat>(weight_arg), {});
   auto mixed = loom::buffer::view<loom::type::dynamic, kHcHidden>(
       loom::buffer::cast<BFloat>(mixed_arg), loom::type::indices{capacity});
-  Index total = end * Index{kHcHidden};
-  Index stride = hc_global_stride();
-  for (Index task = hc_global_task(); task < total; task = task + stride) {
-    loom::assume(loom::predicate::range(task, 0, total));
-    Index token = task / Index{kHcHidden};
-    Index feature = task % Index{kHcHidden};
-    loom::assume(loom::predicate::ge(token, 0) &&
-                 loom::predicate::lt(token, capacity));
-    loom::assume(loom::predicate::ge(feature, 0) &&
-                 loom::predicate::lt(feature, Index{kHcHidden}));
-    float combined = 0.0f;
+  Index feature = static_cast<Index>(loom::kernel::workgroup::id.x);
+  loom::assume(loom::predicate::range(feature, 0, kHcHidden - 1));
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  Float4 zero = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+  for (Index first = Index{0}; first < end; first = first + Index{4}) {
+    Index last = end - Index{1};
+    Index t0 = first;
+    Index t1 = loom::index::min(first + Index{1}, last);
+    Index t2 = loom::index::min(first + Index{2}, last);
+    Index t3 = loom::index::min(first + Index{3}, last);
+    loom::assume(loom::predicate::ge(last, 0) &&
+                 loom::predicate::lt(last, capacity));
+    loom::assume(loom::predicate::ge(t0, 0) &&
+                 loom::predicate::lt(t0, capacity));
+    loom::assume(loom::predicate::ge(t1, 0) &&
+                 loom::predicate::lt(t1, capacity));
+    loom::assume(loom::predicate::ge(t2, 0) &&
+                 loom::predicate::lt(t2, capacity));
+    loom::assume(loom::predicate::ge(t3, 0) &&
+                 loom::predicate::lt(t3, capacity));
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
     for (Index stream = Index{0}; stream < Index{kHcStreams};
          stream = stream + Index{1}) {
       Index weight_row = stream * Index{kHcHidden} + feature;
       loom::assume(loom::predicate::ge(weight_row, 0) &&
                    loom::predicate::lt(weight_row, Index{kHcChannels}));
-      float dot = 0.0f;
-      for (Index rank = Index{0}; rank < Index{kHcRank};
-           rank = rank + Index{1}) {
-        float x = static_cast<float>(loom::view::load(lowrank, token, rank));
-        float w = static_cast<float>(loom::view::load(weight, weight_row, rank));
-        dot = dot + x * w;
+      Float4 p0 = zero, p1 = zero, p2 = zero, p3 = zero;
+      for (Index chunk = lane; chunk < Index{32};
+           chunk = chunk + lane_width) {
+        Index col = chunk * Index{8};
+        loom::assume(loom::predicate::ge(col, 0) &&
+                     loom::predicate::le(col, Index{kHcRank - 8}));
+        BFloat8 wv = loom::vector::load<BFloat8>(
+            weight, loom::type::indices{weight_row, col});
+        BFloat8 x0 = loom::vector::load<BFloat8>(
+            lowrank, loom::type::indices{t0, col});
+        p0 = loom::vector::dot2f(x0, wv, p0);
+        if (first + Index{1} < end) {
+          BFloat8 x1 = loom::vector::load<BFloat8>(
+              lowrank, loom::type::indices{t1, col});
+          p1 = loom::vector::dot2f(x1, wv, p1);
+        }
+        if (first + Index{2} < end) {
+          BFloat8 x2 = loom::vector::load<BFloat8>(
+              lowrank, loom::type::indices{t2, col});
+          p2 = loom::vector::dot2f(x2, wv, p2);
+        }
+        if (first + Index{3} < end) {
+          BFloat8 x3 = loom::vector::load<BFloat8>(
+              lowrank, loom::type::indices{t3, col});
+          p3 = loom::vector::dot2f(x3, wv, p3);
+        }
       }
-      float rounded = hc_bf16_round(dot);
-      float gate = hc_sigmoid(rounded);
-      float norm = static_cast<float>(
-          loom::view::load(normalized, token, stream, feature));
-      combined = combined + gate * norm;
+      float s0 = loom::template_apply<qwen4_reduce_sum>(
+          loom::vector::reduce::addf(p0, 0.0f));
+      float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+      if (first + Index{1} < end) {
+        s1 = loom::template_apply<qwen4_reduce_sum>(
+            loom::vector::reduce::addf(p1, 0.0f));
+        if (first + Index{2} < end) {
+          s2 = loom::template_apply<qwen4_reduce_sum>(
+              loom::vector::reduce::addf(p2, 0.0f));
+          if (first + Index{3} < end) {
+            s3 = loom::template_apply<qwen4_reduce_sum>(
+                loom::vector::reduce::addf(p3, 0.0f));
+          }
+        }
+      }
+      if (lane == Index{0}) {
+        if (first < end) {
+          float gate = hc_sigmoid(hc_bf16_round(s0));
+          float value = static_cast<float>(
+              loom::view::load(normalized, first, stream, feature));
+          c0 = c0 + gate * value;
+        }
+        if (first + Index{1} < end) {
+          float gate = hc_sigmoid(hc_bf16_round(s1));
+          float value = static_cast<float>(
+              loom::view::load(normalized, first + Index{1}, stream, feature));
+          c1 = c1 + gate * value;
+        }
+        if (first + Index{2} < end) {
+          float gate = hc_sigmoid(hc_bf16_round(s2));
+          float value = static_cast<float>(
+              loom::view::load(normalized, first + Index{2}, stream, feature));
+          c2 = c2 + gate * value;
+        }
+        if (first + Index{3} < end) {
+          float gate = hc_sigmoid(hc_bf16_round(s3));
+          float value = static_cast<float>(
+              loom::view::load(normalized, first + Index{3}, stream, feature));
+          c3 = c3 + gate * value;
+        }
+      }
     }
-    float mean = combined * 0.25f;
-    loom::view::store(static_cast<BFloat>(mean), mixed, token, feature);
+    if (lane == Index{0}) {
+      if (first < end) {
+        loom::view::store(static_cast<BFloat>(c0 * 0.25f), mixed, t0, feature);
+      }
+      if (first + Index{1} < end) {
+        loom::view::store(static_cast<BFloat>(c1 * 0.25f), mixed, t1, feature);
+      }
+      if (first + Index{2} < end) {
+        loom::view::store(static_cast<BFloat>(c2 * 0.25f), mixed, t2, feature);
+      }
+      if (first + Index{3} < end) {
+        loom::view::store(static_cast<BFloat>(c3 * 0.25f), mixed, t3, feature);
+      }
+    }
   }
 }
 
 static loom::kernel::configuration configure_hc_up_mix(bool neural_enabled,
                                                        Index row_capacity) {
-  Index tasks = row_capacity * Index{kHcHidden};
-  Index groups = hc_groups(tasks);
-  groups = loom::index::min(groups, Index{65536});
-  Index active = neural_enabled ? groups : Index{0};
+  (void)row_capacity;
+  Index active = neural_enabled ? Index{kHcHidden} : Index{0};
   return {{loom::index::cast<unsigned>(active), 1u, 1u},
-          {1u, 1u, 1u}};
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_hc_up_mix), loom::symbol("hc_up_mix")]]
@@ -433,11 +740,9 @@ void hc_up_mix(Index capacity_argument, Bytes span_arg,
 }
 
 static loom::kernel::configuration configure_hc_matrix_up(Index active_rows) {
-  Index tasks = active_rows * Index{kHcHidden};
-  Index groups = hc_groups(tasks);
-  groups = loom::index::min(groups, Index{65536});
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
-          {1u, 1u, 1u}};
+  (void)active_rows;
+  return {{loom::index::cast<unsigned>(Index{kHcHidden}), 1u, 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_hc_matrix_up), loom::symbol("hc_matrix_up")]]
@@ -452,13 +757,11 @@ void hc_matrix_up(Bytes span_arg, ConstBytes normalized_arg,
 // --- Stream combine ------------------------------------------------------
 
 static loom::kernel::configuration configure_hc_combine(bool neural_enabled) {
-  Index tokens = flash_next_token_count;
-  Index tasks = tokens * Index{kHcChannels};
-  Index groups = hc_groups(tasks);
-  groups = loom::index::min(groups, Index{65536});
-  Index active = neural_enabled ? groups : Index{0};
-  return {{loom::index::cast<unsigned>(active), 1u, 1u},
-          {1u, 1u, 1u}};
+  Index workers = Index{64};
+  Index active = neural_enabled ? workers : Index{0};
+  return {{loom::index::cast<unsigned>(Index{kHcStreams}),
+           loom::index::cast<unsigned>(active), 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_hc_combine), loom::symbol("hc_combine")]]
@@ -478,37 +781,45 @@ void hc_combine(Bytes span_arg, ConstBytes residual_arg,
       loom::type::indices{tokens});
   auto output = loom::buffer::view<loom::type::dynamic, 4, kHcHidden>(
       loom::buffer::cast<BFloat>(output_arg), loom::type::indices{tokens});
-  Index total = end * Index{kHcChannels};
-  Index stride = hc_global_stride();
-  for (Index task = hc_global_task(); task < total; task = task + stride) {
-    loom::assume(loom::predicate::range(task, 0, total));
-    Index token = task / Index{kHcChannels};
-    Index within = task % Index{kHcChannels};
-    Index stream = within / Index{kHcHidden};
-    Index feature = within % Index{kHcHidden};
+  Index stream = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.y);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.y);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
+  loom::assume(loom::predicate::ge(stream, 0) &&
+               loom::predicate::lt(stream, Index{kHcStreams}));
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  for (Index token = worker; token < end; token = token + workers) {
     loom::assume(loom::predicate::ge(token, 0) &&
                  loom::predicate::lt(token, tokens));
-    loom::assume(loom::predicate::ge(stream, 0) &&
-                 loom::predicate::lt(stream, Index{kHcStreams}));
-    loom::assume(loom::predicate::ge(feature, 0) &&
-                 loom::predicate::lt(feature, Index{kHcHidden}));
-    float residual_value = static_cast<float>(
-        loom::view::load(residual, token, stream, feature));
-    float projected_value = static_cast<float>(
-        loom::view::load(projected, token, feature));
     float gate = loom::view::load(injection, token, stream);
-    float sum = residual_value + projected_value * gate;
-    loom::view::store(static_cast<BFloat>(sum), output, token, stream,
-                      feature);
+    Float8 gate_vec = gate;
+    for (Index chunk = lane; chunk < Index{256}; chunk = chunk + lane_width) {
+      Index channel = chunk * Index{8};
+      loom::assume(loom::predicate::ge(channel, 0) &&
+                   loom::predicate::le(channel, Index{kHcHidden - 8}));
+      BFloat8 r_stored = loom::vector::load<BFloat8>(
+          residual, loom::type::indices{token, stream, channel});
+      BFloat8 p_stored = loom::vector::load<BFloat8>(
+          projected, loom::type::indices{token, channel});
+      Float8 r = loom::convert<Float8>(r_stored);
+      Float8 p = loom::convert<Float8>(p_stored);
+      Float8 sum = loom::vector::fmaf(p, gate_vec, r);
+      BFloat8 packed = loom::convert<BFloat8>(sum);
+      loom::vector::store(
+          packed, output, loom::type::indices{token, stream, channel});
+    }
   }
 }
 
 static loom::kernel::configuration configure_hc_combine_normalize(
     Index live_rows) {
-  Index tasks = live_rows * Index{kHcStreams};
-  Index groups = hc_groups(tasks);
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u},
-          {1u, 1u, 1u}};
+  Index capped = loom::index::max(live_rows, Index{1});
+  Index workers = loom::index::min(capped, Index{64});
+  return {{loom::index::cast<unsigned>(workers),
+           loom::index::cast<unsigned>(Index{kHcStreams}), 1u},
+          {loom::target::subgroup::size(), 1u, 1u}};
 }
 
 [[loom::kernel(configure_hc_combine_normalize),
@@ -535,51 +846,63 @@ void hc_combine_normalize(Bytes span_arg, ConstBytes residual_arg,
   auto normalized = loom::buffer::view<loom::type::dynamic, 4, kHcHidden>(
       loom::buffer::cast<BFloat>(normalized_arg),
       loom::type::indices{tokens});
-  Index total = end * Index{kHcStreams};
-  Index stride = hc_global_stride();
-  for (Index task = hc_global_task(); task < total; task = task + stride) {
-    loom::assume(loom::predicate::range(task, 0, total));
-    Index token = task / Index{kHcStreams};
-    Index stream = task % Index{kHcStreams};
+  Index worker = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index workers = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index stream = static_cast<Index>(loom::kernel::workgroup::id.y);
+  Index lane = static_cast<Index>(loom::kernel::subgroup::lane_id());
+  Index lane_width = loom::template_apply<qwen4_lane_size>();
+  loom::assume(loom::predicate::ge(stream, 0) &&
+               loom::predicate::lt(stream, Index{kHcStreams}));
+  loom::assume(loom::predicate::ge(lane, 0) &&
+               loom::predicate::lt(lane, lane_width));
+  for (Index token = worker; token < end; token = token + workers) {
     loom::assume(loom::predicate::ge(token, 0) &&
                  loom::predicate::lt(token, tokens));
-    loom::assume(loom::predicate::ge(stream, 0) &&
-                 loom::predicate::lt(stream, Index{kHcStreams}));
     float gate = loom::view::load(injection, token, stream);
-    float sum = 0.0f;
-    for (Index feature = Index{0}; feature < Index{kHcHidden};
-         feature = feature + Index{1}) {
-      float residual_value = static_cast<float>(
-          loom::view::load(residual, token, stream, feature));
-      float projected_value = static_cast<float>(
-          loom::view::load(projected, token, feature));
-      float combined = residual_value + projected_value * gate;
-      BFloat packed = static_cast<BFloat>(combined);
-      loom::view::store(packed, output, token, stream, feature);
-      float value = static_cast<float>(packed);
-      sum = sum + value * value;
+    Float8 gate_vec = gate;
+    Float8 sum_vec = Float8{0.0f, 0.0f, 0.0f, 0.0f,
+                            0.0f, 0.0f, 0.0f, 0.0f};
+    for (Index chunk = lane; chunk < Index{256}; chunk = chunk + lane_width) {
+      Index channel = chunk * Index{8};
+      loom::assume(loom::predicate::ge(channel, 0) &&
+                   loom::predicate::le(channel, Index{kHcHidden - 8}));
+      BFloat8 r_stored = loom::vector::load<BFloat8>(
+          residual, loom::type::indices{token, stream, channel});
+      BFloat8 p_stored = loom::vector::load<BFloat8>(
+          projected, loom::type::indices{token, channel});
+      Float8 r = loom::convert<Float8>(r_stored);
+      Float8 p = loom::convert<Float8>(p_stored);
+      Float8 combined = loom::vector::fmaf(p, gate_vec, r);
+      BFloat8 packed = loom::convert<BFloat8>(combined);
+      loom::vector::store(
+          packed, output, loom::type::indices{token, stream, channel});
+      Float8 rounded = loom::convert<Float8>(packed);
+      sum_vec = loom::vector::fmaf(rounded, rounded, sum_vec);
     }
+    float local = loom::vector::reduce::addf(sum_vec, 0.0f);
+    float sum = loom::template_apply<qwen4_reduce_sum>(local);
     float inv_width = 1.0f / static_cast<float>(kHcHidden);
     float epsilon = 9.9999999999999995e-07f;
     float inverse = loom::scalar::rsqrtf(sum * inv_width + epsilon);
-    for (Index feature = Index{0}; feature < Index{kHcHidden};
-         feature = feature + Index{1}) {
-      float value = static_cast<float>(
-          loom::view::load(output, token, stream, feature));
-      float scale = loom::view::load(gamma, stream, feature);
-      float normed = value * inverse * scale;
-      loom::view::store(static_cast<BFloat>(normed), normalized, token, stream,
-                        feature);
+    Float8 inverse_vec = inverse;
+    for (Index chunk = lane; chunk < Index{256}; chunk = chunk + lane_width) {
+      Index channel = chunk * Index{8};
+      loom::assume(loom::predicate::ge(channel, 0) &&
+                   loom::predicate::le(channel, Index{kHcHidden - 8}));
+      BFloat8 stored = loom::vector::load<BFloat8>(
+          output, loom::type::indices{token, stream, channel});
+      Float8 values = loom::convert<Float8>(stored);
+      Float8 scales = loom::vector::load<Float8>(
+          gamma, loom::type::indices{stream, channel});
+      Float8 normed = (values * inverse_vec) * scales;
+      BFloat8 packed = loom::convert<BFloat8>(normed);
+      loom::vector::store(
+          packed, normalized, loom::type::indices{token, stream, channel});
     }
   }
 }
 
 // --- Cross-translation-unit command wrappers -----------------------------
-//
-// Loom C++ compiles configured kernels per translation unit and does not
-// expose cross-TU kernel declarations, so the composition command programs
-// call these command wrappers.  Each wrapper launches its kernel directly
-// with the same workload and launch arguments as the preview declaration.
 
 [[loom::command_program, loom::symbol("qwen4_hc_normalize_op")]]
 void qwen4_hc_normalize_op(bool neural_enabled, Index row_capacity,

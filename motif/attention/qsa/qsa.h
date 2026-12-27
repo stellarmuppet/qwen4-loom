@@ -326,6 +326,15 @@ void qsa_matrix_apply_head(Index tokens, Index heads, Index head_index,
                            Bytes arena, Offset key_base, Offset value_base,
                            Bytes queries, Bytes gates, Bytes output);
 
+void qsa_matrix_apply_query_head(
+    Index tokens, Index heads, Index query_head, Index begin, Index length,
+    Index count, QsaStatic2052View descriptors, Index capacity, Index pool,
+    Bytes pages, Offset map_origin, Bytes arena, Offset key_base,
+    Offset value_base, Bytes queries, Bytes gates, Bytes output);
+
+[[loom::pure, loom::symbol("qsa.cohort.attention.workers")]] Index
+qsa_cohort_attention_workers(Index cohort_tokens);
+
 // --- Selection / score geometry -------------------------------------------
 
 [[loom::pure, loom::symbol("qsa_score_layout")]] QsaScoreLayout

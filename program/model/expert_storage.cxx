@@ -93,9 +93,11 @@ QwenExpertRecords qwen_expert_records_provider(Index tokens,
                                                Index verification) {
   (void)tokens;
   (void)verification;
-  // Native E4M3FN matrix schedule: grouped records of up to 64 routes
-  // (preview qwen4_expert_schedule: matrix=true -> rows 64, threads 256).
-  return {true, Index{64}};
+  // Native E4M3FN schedule matches preview qwen4_expert_schedule:
+  // general packets use 64-route matrix records; short dot packets use
+  // 4-route records.
+  bool matrix = flash_next_dot_packet == Index{0};
+  return {true, matrix ? Index{64} : Index{4}};
 }
 
 [[loom::pure]]

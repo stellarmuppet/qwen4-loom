@@ -7,6 +7,8 @@
 
 #include "model.h"
 
+#include <loomcxx/target.h>
+
 // --- Exact configuration defaults ----------------------------------------
 
 [[loom::config("qwen4.experts.host_layers"),
@@ -98,3 +100,68 @@ QwenPleRow qwen_ple_row_provider() {
   // shard window (128 shards).
   return {Offset{Qwen4PleRowBytes}, static_cast<int>(Qwen4PleShardRows)};
 }
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_lane_size)
+[[loom::priority(20)]]
+Index qwen4_lane_size_gpu() [[loom::where(loom::target::subgroup::size() == 32u)]] {
+  return Index{32};
+}
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_lane_size)
+[[loom::priority(1)]]
+Index qwen4_lane_size_cpu() { return Index{1}; }
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_reduce_sum)
+[[loom::priority(20)]]
+float qwen4_reduce_sum_gpu(float value)
+    [[loom::where(loom::target::subgroup::size() == 32u)]] {
+  return loom::kernel::subgroup::reduce::addf(value);
+}
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_reduce_sum)
+[[loom::priority(1)]]
+float qwen4_reduce_sum_cpu(float value) { return value; }
+
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_reduce_sum4)
+[[loom::priority(20)]]
+float qwen4_reduce_sum4_gpu(float value)
+    [[loom::where(loom::target::subgroup::size() == 32u)]] {
+  return loom::kernel::subgroup::reduce::addf<4>(value);
+}
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_reduce_sum4)
+[[loom::priority(1)]]
+float qwen4_reduce_sum4_cpu(float value) { return value; }
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_reduce_max)
+[[loom::priority(20)]]
+float qwen4_reduce_max_gpu(float value)
+    [[loom::where(loom::target::subgroup::size() == 32u)]] {
+  return loom::kernel::subgroup::reduce::maxnumf(value);
+}
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_reduce_max)
+[[loom::priority(1)]]
+float qwen4_reduce_max_cpu(float value) { return value; }
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_reduce_min_ui)
+[[loom::priority(20)]]
+unsigned int qwen4_reduce_min_ui_gpu(unsigned int value)
+    [[loom::where(loom::target::subgroup::size() == 32u)]] {
+  return loom::kernel::subgroup::reduce::minui(value);
+}
+
+LOOM_DEVICE
+LOOM_TEMPLATE_DEF(qwen4_reduce_min_ui)
+[[loom::priority(1)]]
+unsigned int qwen4_reduce_min_ui_cpu(unsigned int value) { return value; }

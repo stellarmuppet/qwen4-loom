@@ -1,8 +1,9 @@
 // Ported from the Qwen4 Loom preview program/text/qwen_sparse/qsa_matrix.loom
 // (Copyright 2026 AMD ROCm Software). SPDX-License-Identifier: MIT
 //
-// Cohort attention entry point. Each nonempty cohort resolves its cache origin,
-// page map, and descriptor union once and applies both KV heads.
+// Cohort attention entry point. Each query head is one workgroup; y workers
+// stride over the live cohort groups. Each nonempty cohort resolves its cache
+// origin, page map, and descriptor union once.
 
 #include "../service.h"
 
@@ -16,11 +17,17 @@ void qsa_cohort_attention_apply(Offset key_origin, Offset value_origin,
   Index capacity = flash_next_context_capacity;
   Index pool = flash_next_pool_capacity;
   Index group_count = qsa_cohort_extent(epoch);
+  Index query_head = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index first_group = static_cast<Index>(loom::kernel::workgroup::id.y);
+  Index group_stride = static_cast<Index>(loom::kernel::workgroup::count.y);
+  QwenDimensions dims = qwen_dimensions();
+  Index heads = dims.query_heads;
+  loom::assume(loom::predicate::ge(query_head, 0) &&
+               loom::predicate::lt(query_head, heads));
   Index c0{0};
   Index c1{1};
-  Index c2{2};
-  Index c4{4};
-  for (Index group = c0; group < group_count; group = group + c1) {
+  for (Index group = first_group; group < group_count;
+       group = group + group_stride) {
     QsaCohortViews views = qsa_cohort_views(cohorts, group);
     auto header = views.header;
     auto descriptors = views.records;
@@ -50,23 +57,26 @@ void qsa_cohort_attention_apply(Offset key_origin, Offset value_origin,
       Offset value_base =
           qsa_flash_next_cache_origin(rows, resident_row, value_origin);
       Offset map_origin = qwen38_row_kv_map_origin(rows, resident_row);
-      QwenDimensions dims = qwen_dimensions();
-      Index heads = dims.query_heads;
-      for (Index head = c0; head < c2; head = head + c1) {
-        qsa_matrix_apply_head(tokens, heads, head, begin, length, count,
-                              descriptors, capacity, pool, rows, map_origin,
-                              arena, key_base, value_base, queries, gates,
-                              output);
-      }
+      qsa_matrix_apply_query_head(tokens, heads, query_head, begin, length,
+                                  count, descriptors, capacity, pool, rows,
+                                  map_origin, arena, key_base, value_base,
+                                  queries, gates, output);
     }
   }
+  (void)c0;
+  (void)c1;
 }
 
 static loom::kernel::configuration configure_cohort_attention(
     Index cohort_tokens) {
-  Index groups = loom::index::ugt(cohort_tokens, Index{0}) ? Index{1}
-                                                           : Index{0};
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u}, {1u, 1u, 1u}};
+  QwenDimensions dims = qwen_dimensions();
+  Index heads = dims.query_heads;
+  Index workers = qsa_cohort_attention_workers(cohort_tokens);
+  unsigned lane_width = loom::target::subgroup::size();
+  bool active = workers > Index{0};
+  unsigned grid_x = active ? loom::index::cast<unsigned>(heads) : 0u;
+  unsigned grid_y = active ? loom::index::cast<unsigned>(workers) : 0u;
+  return {{grid_x, grid_y, 1u}, {lane_width, 1u, 1u}};
 }
 
 [[loom::kernel(configure_cohort_attention),

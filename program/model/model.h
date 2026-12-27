@@ -298,6 +298,20 @@ qwen_sparse_vocabulary_dot(Index width, Index group_size, Index capacity,
                            Index first, Index end, Index row, Index lane,
                            Index stride, Bytes input, Bytes weight);
 
+LOOM_DEVICE LOOM_TEMPLATE_DECL("qwen4.lane_size") Index qwen4_lane_size();
+
+LOOM_DEVICE LOOM_TEMPLATE_DECL("qwen4.reduce_sum") float qwen4_reduce_sum(
+    float value);
+
+LOOM_DEVICE LOOM_TEMPLATE_DECL("qwen4.reduce_sum4") float qwen4_reduce_sum4(
+    float value);
+
+LOOM_DEVICE LOOM_TEMPLATE_DECL("qwen4.reduce_max") float qwen4_reduce_max(
+    float value);
+
+LOOM_DEVICE LOOM_TEMPLATE_DECL("qwen4.reduce_min_ui") unsigned int
+qwen4_reduce_min_ui(unsigned int value);
+
 // --- QSA projection template families ------------------------------------
 
 LOOM_TEMPLATE_DECL("qsa.project.index_key") F32View128
