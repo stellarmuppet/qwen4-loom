@@ -180,6 +180,91 @@ controls (`enable_thinking`, `reasoning_effort`, `preserve_thinking`,
 `chat_template_kwargs`, `tools`) follow the publisher's `encoding_qwen4.py`
 reference; see `test/fixtures/chat_cases.json`.
 
+## Benchmarks
+
+These are informal client-side sanity numbers from the development workstation
+**as-is** — the headless compute AMD Radeon Pro W7900 (`amdgpu://1`, single
+card) running under a self-imposed **204 W board power cap** (intentional, for
+stability under sustained load) with every GPU 1 lifecycle wrapped in
+`tools/gpu-lock`. They are not a claim about what an uncapped card or a
+different host can do. Measurements are the server's `/v1/chat/completions`
+`timings` fields from one server instance (`paged-chat` preset, greedy
+`temperature=0`, elastic 44 GiB pool), after the `sw-3g9.7` optimization pass
+(`f082e04`).
+
+### Test workstation
+
+- **CPU:** AMD Ryzen Threadripper 3970X (32 cores / 64 threads, single socket)
+- **Motherboard:** Gigabyte TRX40 AORUS MASTER (BIOS F7, 2022-09-07)
+- **RAM:** 128 GiB DDR4 (8 × 16 GiB dual-rank DIMMs across channels A–D),
+  configured at 2133 MT/s
+- **GPUs:** 2 × AMD Radeon Pro W7900, 48 GB GDDR6 each; `0000:4c:00.0`
+  (`amdgpu://1`) is the headless compute card, `0000:23:00.0` is the display
+  card
+- **OS:** Fedora Linux 45 (KDE Plasma), kernel `7.3.9-300.fc45.x86_64`
+- **GPU runtime config:** 204 W board-power cap per card, runtime PM disabled;
+  weights served from the verified local checkpoint copy
+- **Toolchain:** `stellarmuppet/hrx-system` `main` @ `ad1e21cf40`, staged
+  tools in `/home/stella/workspace/venvs/hrx-serve/bin`; package commit
+  `f082e04`; native FP8 E4M3FN routed experts with BF16 dense/shared/head
+  weights
+
+### Serving benchmark
+
+Single server, sequential requests (`scratch/bench_opt_final.out`). "Cold"
+is the first request after server start, which fills the per-layer expert
+cache from the host-paged expert bank; "warm" is the next request on the same
+server.
+
+| Request | Prompt tokens | Prompt time | Prompt throughput | Decode | Generated |
+| --- | ---: | ---: | ---: | --- | --- |
+| `What is 2+2?`, `enable_thinking=false`, `max_tokens=1` (cold first request) | 30 | 344.72 ms | 87.03 tok/s | `predicted_ms=0` (`max_tokens=1`) | `"2"` |
+| `What is 2+2?`, `enable_thinking=false`, `max_tokens=4` (warm expert cache) | 30 | 68.17 ms | 440.11 tok/s | 4 tokens in 53.38 ms = 56.20 tok/s (~17.8 ms/token) | `"2 + 2"` |
+| `Hi`, `reasoning_effort=low`, `max_tokens=1` | 23 | 74.47 ms | 308.85 tok/s | `predicted_ms=0` (`max_tokens=1`) | `reasoning_content="The"` |
+
+For comparison, the pre-optimization baseline (`ed3d427`) measured ~0.333 tok/s
+prompt and ~0.300 tok/s decode. The cold 30-token prompt is dominated by the
+first expert-cache fill (~279 ms of device time); a warm 30-token prompt is
+memory-bandwidth bound. Plain non-speculative decode is bounded by dense/head
+and active-expert weight reads (~5.6 GB/token) plus per-token expert-cache
+miss fills (~5.7 ms/token at the measured host-bank copy rate). The preview
+model-card preset uses DFlash2 draft speculation (`draft_depth=7`); this
+package's `paged-chat` preset has `draft_depth=0` because DFlash2/MTP is
+deferred to `sw-3g9.6`, so the plain-decode number is not directly comparable
+to the preview card's 100–200 tok/s speculative figure.
+
+Device-profile evidence from the same pass (`scratch/profile_r6.out`, dispatch
+events at 100 MHz):
+
+- **Cold prompt forward (~330 ms device time):** `qwen4_cache_fill_local`
+  279.1 ms (dominant), `qwen4_project_tile` 12.7 ms, `qwen4_gate_up_at_kernel`
+  9.3 ms, `qwen4_down_at_kernel` 6.5 ms, `hc_matrix_up` 4.5 ms, QSA
+  pool/prepare/merge ~5 ms, `qwen4_router_project` 1.5 ms,
+  `flash_next_vocabulary` 1.5 ms, `shared_gate_up` 1.1 ms.
+- **Decode forward (~18.5 ms):** `qwen4_cache_fill_local` ~5.7 ms,
+  `qwen4_project` ~4.3 ms, `qwen4_gate_up_at_kernel` ~1.5 ms,
+  `flash_next_vocabulary` ~1.5 ms, `hc_down_inject_packed` ~1.0 ms,
+  `qwen4_down_at_kernel` ~0.7 ms, `hc_up_mix` ~0.7 ms,
+  `hc_combine_normalize` ~0.5 ms.
+
+Registration/compile and memory evidence for the same run: `commands=7`,
+`kernels=69`, `reused_kernels=63`, `entries=132`, `warnings=0`, `errors=0`;
+`host_bytes=33,237,237,760`, `reserved_bytes=4,679,073,792`; elastic
+commitment rises from `0` at ready to `4,679,073,792` bytes after the first
+request.
+
+### Parity evidence
+
+- Forward oracle (`tools/check_forward_oracle.py --all`): `what_is_2_plus_2`
+  PASS with generated `[17, 478, 220, 17]` (`2 + 2`, argmax logit `24.0`);
+  `hi` PASS with generated `[18103, 0, 3437, 579]` (`Hey! What's`, argmax
+  logit `24.25`).
+- Real GPU 1 server greedy requests match both oracle cases: `"2 + 2"` and
+  `"Hey! What's"` (see also the dated `docs/porting-notes.md` record for the
+  QSA panel-coverage and expert-cache copy fixes that restored parity).
+- Kernel unit checks: CPU `x86:avx2` 12 test files / 44 cases passed; GPU 1
+  `amdgpu://1` 12 files / 47 cases passed; GPU 1 access sanitizer 47/47 passed.
+
 ## Validation and measured limits
 
 The dated validation record in `docs/porting-notes.md` contains exact
@@ -199,6 +284,14 @@ speculative draft benchmark. Full-model `test/smoke_chat.py` and
 protocol/tools/streaming paths are covered by fixture-server checks. The core
 package does not require or modify `hrx-system`, `qwen3-coder-next`, `/archive`,
 or `~/workspace`.
+
+## Generated with
+
+The port, optimization pass, validation runs, benchmarks, and documentation
+for this session were generated with **DeepSeek V4.1 Flash 1214**
+(`deepseek/deepseek-v4.1-flash-1214`) through
+[OpenRouter](https://openrouter.ai/). For the record, the token cost of this
+session was approximately **$8**.
 
 ## Attribution
 
