@@ -144,11 +144,11 @@ void qwen4_ple_cache_begin_kernel(Bytes span, Bytes cache, Bytes transfers) {
 }
 
 static loom::kernel::configuration configure_ple_cache_plan_proxy() {
-  Index packet = qwen38_packet_capacity;
-  Index heads{16};
-  Index requests = packet * heads;
-  Index groups = loom::index::min(requests, Index{1024});
-  return {{loom::index::cast<unsigned>(groups), 1u, 1u}, {1u, 1u, 1u}};
+  // Reserve scans and claims the shared directory without device atomics on
+  // the portable CPU task target; one worker owns the reservation order.
+  // Publication stays parallel: it only clears pending bits on each owner's
+  // distinct tag after the read fence.
+  return {{1u, 1u, 1u}, {1u, 1u, 1u}};
 }
 
 [[loom::kernel(configure_ple_cache_plan_proxy),

@@ -907,6 +907,14 @@ unchanged; CPU runs used `--device=task` (`x86:avx2`).
     `qwen4_ple_publish_history_commit_at`,
     `flash_next_commit_ple_history_apply`) and lane-local publish-tail copy in
     `qsa_indexer.cxx`.
+  - PLE cache-plan reservation race fixed: the non-atomic directory reserve in
+    `qwen4_ple_cache_plan_body` was being launched across up to 1024
+    workgroups, allowing concurrent claims of the same directory sets and
+    stale/wrong PLE rows that made repeated identical requests and DFlash2
+    seeded sampling nondeterministic. `configure_ple_cache_plan_proxy` in
+    `program/service/qwen_sparse/ple_epoch.cxx` now launches one worker that
+    owns reservation order; publication remains parallel because each owner
+    clears only its distinct pending tag after the read fence.
 - **Draft-kernel optimization:** vectorized lane/subgroup implementations for
   `dflash_linear` (~177.6 ms → 4.10 ms over 114 calls), `dflash_norm`
   (~7.5 ms → 0.11 ms), `dflash_swiglu` (~2.0 ms → 0.10 ms),
@@ -934,45 +942,84 @@ unchanged; CPU runs used `--device=task` (`x86:avx2`).
     --preset=fp8-paged-dflash2 --origin=checkpoint=<bf16 arch>
     --origin=fp8=<fp8 arch> --origin=draft=<draft arch>`): exit 0, all 23 FP8
     shards + 11 BF16 PLE shards + `draft.safetensors` + tokenizer resolved.
-- **Greedy parity:** six prompts (`math`, `count64`, `haiku`, `primes`,
-  `reason_low`, `multiturn`) on one server run per model, same greedy
-  `temperature=0` requests. Our `fp8-paged-dflash2` output, reasoning content,
-  finish reason, and usage matched the archived preview `fp8-paged-dflash2`
-  reference on all six; `draft_n`/accepted were identical on four prompts and
-  differed by a few proposals on `haiku` (ours 42/8 vs preview 45/8) and
-  `reason_low` (ours 43/16 vs preview 42/16) with identical accepted counts
-  and outputs. The non-draft `paged-chat` baseline matched five of six
-  (`haiku` differed: baseline `"frozen, then let go."` vs preview/ours
-  `"frozen, waiting, still."`); the baseline itself changes with
-  prefill/context capacity, indicating numerical sensitivity on that prompt
-  rather than a DFlash2 state/commit divergence. Preview reference runs used a
-  copied checkout (`scratch/preview_copy`) with symlinked weights and only the
-  copy's `.loom` `nothrow` syntax patched; original `~/workspace` files were
-  untouched.
-- **Final GPU 1 benchmark (`--mode=benchmark`, 204 W cap, single card,
-  `scratch/bench_dflash_final.out` / `.tmp/bench_final.log`, one server per
-  preset, greedy):**
-  - `fp8-paged-dflash2`, `What is 2+2? Answer with one digit.`,
-    `max_tokens=4` (cold first prompt): `"4"`, 35 prompt tokens,
-    `prompt_ms=401.32` = `87.21 tok/s`; `predicted_ms=67.14` for 2 tokens
-    (`14.89 tok/s`); `draft_n=5`, accepted `0`.
-  - `fp8-paged-dflash2`, `Count from 1 to 20, separated by spaces.`,
-    `max_tokens=32` (first count request): `"1 2 ... 14"`, 36 prompt tokens,
-    `prompt_ms=142.47` = `252.69 tok/s`; `predicted_ms=244.81` =
-    `126.63 tok/s`; `draft_n=28`, accepted `27`.
-  - Same count request repeated (warm expert cache): `prompt_ms=81.05` =
-    `444.18 tok/s`; 32 tokens in `predicted_ms=206.69` = `149.98 tok/s`;
-    `draft_n=28`, accepted `27`; output identical.
-  - `fp8-paged-dflash2`, `Hi`, `max_tokens=1`: `"Hey"`, `prompt_ms=70.58` =
-    `340.03 tok/s`, `predicted_ms=0`.
-  - `paged-chat` same warm count request: `prompt_ms=66.50` = `541.35 tok/s`;
-    32 tokens in `predicted_ms=428.69` = `72.31 tok/s`. Same first count
-    request: `prompt_ms=136.35` = `264.02 tok/s`, `predicted_ms=470.21` =
-    `65.93 tok/s`. Warm decode speedup is ~2.07× (`72.31` → `149.98 tok/s`);
-    prompt processing is slightly lower on the draft preset due to draft/capture
-    work.
-- **Limits:** validation covers greedy requests across the six-prompt set and
-  unit/access-sanitizer checks; seeded speculative sampling and full-model
-  `test/smoke_chat.py` / `test/prefill_boundary.py` were not run end-to-end on
-  real weights. The archived preview reference was exercised through a copied
-  checkout to avoid editing `~/workspace`.
+- **Greedy and seeded parity after the PLE plan race fix** (`.tmp/parity_final_out.log`, `.tmp/parity_dflash_final.jsonl`, `.tmp/parity_base_final.jsonl`, `.tmp/full_model_validation_final.log`):
+  - Six prompts (`math`, `count64`, `haiku`, `primes`, `reason_low`,
+    `multiturn`) on one server run per preset, greedy `temperature=0`. Our
+    `fp8-paged-dflash2` output, reasoning content, finish reason, and usage
+    match our own non-draft `paged-chat` baseline exactly on all six; repeated
+    identical requests are deterministic.
+  - Seeded winter prompt (`temperature=0.7, top_p=0.9, seed=12345`, repeated):
+    our dflash output is deterministic (`seed1 == seed2`) and matches our
+    `paged-chat` baseline exactly (`"The first hard frost silvered the garden
+    gate overnight, and by morning the whole yard looked like something drawn
+    in pencil and then blown half away."`).
+  - Against the archived preview `fp8-paged-dflash2` reference: five of six
+    prompts match exactly in content, reasoning content, finish reason, and
+    usage (`math`, `count64`, `primes`, `reason_low`, `multiturn`);
+    `draft_n`/accepted match on `math` (`5/0`), `count64` (`49/43`), `primes`
+    (`7/6`), and `multiturn` (`14/8`), and differ only on `reason_low`
+    proposals (`43/16` vs `42/16`, accepted equal). `haiku` differs at the
+    final line: ours/baseline `"frozen, then let go."` vs preview
+    `"frozen, waiting, still."`, with draft stats `34/9` vs `45/8`; our
+    baseline shows the identical difference, so this is existing target
+    numerical sensitivity near a near-tie rather than a DFlash2 state/commit
+    divergence. Seeded winter outputs also differ from preview for the same
+    target numerical reason while matching our baseline exactly.
+  - Preview reference runs used a copied checkout (`scratch/preview_copy`) with
+    symlinked weights and only the copy's `.loom` `nothrow` syntax patched;
+    original `~/workspace` files were untouched.
+- **Full-model validation** (`--device=amdgpu://1`, both presets, final code:
+  `.tmp/full_model_validation_final.log`):
+  - `test/smoke_chat.py`: `smoke_chat: ok` for both presets.
+  - `test/prefill_boundary.py`: `prefill_boundary: ok` for both presets at
+    383/384/383/382/385/400/500 prompt tokens.
+  - Streaming SSE (`stream: true`, `stream_options.include_usage: true`) on
+    `Write a short haiku about winter.` emitted content deltas,
+    `finish_reason=stop`, and positive completion usage on both presets.
+  - Status after requests: `registration=ready`, `error=None`, `phase=ready`,
+    `committed=reserved`, `pending=0`; dflash `reserved=committed=
+    5,218,230,272` bytes, base `4,679,073,792` bytes.
+  - Final unit checks after the fix: CPU `x86:avx2` 15 files / 53 cases passed
+    (`.tmp/unit_final2_cpu.log`); GPU 1 `amdgpu://1` 15 files / 56 cases passed
+    and GPU 1 access sanitizer 56/56 passed (`.tmp/unit_final2_gpu.log`).
+  - Card compile/registration remains `registration=ready`, `error=None`;
+    dflash `commands=8 kernels=96 reused_kernels=44 entries=140 warnings=0
+    errors=0` (`reserved=5,218,230,272`); base `commands=7 kernels=69
+    reused_kernels=63 entries=132 warnings=0 errors=0`
+    (`reserved=4,679,073,792`); `host_bytes=33,237,237,760` both.
+- **Final GPU 1 benchmark matrix after the fix** (`--mode=benchmark`, 204 W cap,
+  single card, one server per preset, greedy unless noted,
+  `.tmp/full_bench_final.log` / `.tmp/full_bench_{dflash,base}.jsonl`):
+  - `fp8-paged-dflash2` cold `What is 2+2?`: 35 prompt tokens,
+    `prompt_ms=398.87` (`87.75 tok/s`), 2 tokens in `68.78 ms` (`14.54 tok/s`),
+    `draft_n=5`, accepted `0`, content `"4"`.
+  - `paged-chat` cold/warm math: cold prompt `385.68 ms` (`90.75 tok/s`), warm
+    prompt `67.84 ms` (`515.93 tok/s`), warm 2 tokens `14.72 ms` (`67.92 tok/s`).
+  - `fp8-paged-dflash2` warm math: prompt `79.73 ms` (`439.00 tok/s`), 2 tokens
+    in `49.51 ms` (`20.20 tok/s`), `draft_n=5`, accepted `0`.
+  - Count-32: dflash first request `146.68 ms` prompt (`245.43 tok/s`), 32
+    tokens in `254.52 ms` (`121.80 tok/s`), `draft_n=28`, accepted `27`;
+    warm count requests `82.03/82.01 ms` prompt (`438.87/438.96 tok/s`), 32
+    tokens in `207.76/206.60 ms` (`149.21/150.05 tok/s`), `28/27`. Baseline
+    first request `140.12 ms` prompt (`256.92 tok/s`), 32 tokens in `483.70 ms`
+    (`64.09 tok/s`); warm `70.91/71.20 ms` prompt (`507.67/505.60 tok/s`),
+    32 tokens in `434.52/433.97 ms` (`71.34/71.43 tok/s`). Warm count-32
+    speedup is ~2.10× (`71.43` -> `150.05 tok/s`).
+  - Count-64: dflash `131.06/137.30 tok/s` (51 tokens) vs baseline
+    `69.67/70.95 tok/s`; count-128: dflash `137.29 tok/s` vs baseline
+    `64.06 tok/s`; `draft_n=112`, accepted `111` on count-128.
+  - Long prefill (384/384/500 prompt tokens): dflash prompt
+    `514.70/543.76/512.72 tok/s` vs baseline `522.15/549.51/525.23 tok/s`;
+    4-token decode dflash `49.20/48.29/47.32 tok/s` (`draft_n=7`, accepted `2`)
+    vs baseline `61.22/61.65/58.35 tok/s`.
+  - Seeded winter repeats (`temperature=0.7, top_p=0.9, seed=12345`): dflash
+    `30.60/31.52 tok/s` (31 tokens, `draft_n=62`, accepted `10`, identical
+    output) vs baseline `60.10/62.76 tok/s` (identical output).
+- **Limits:** validation covers greedy six-prompt parity plus seeded repeat
+  determinism, full-model smoke/prefill-boundary/streaming SSE, card
+  compile/registration, unit suites on CPU and GPU 1, and GPU 1 access
+  sanitizer. The remaining `haiku` and preview seeded differences are target
+  numerical near-tie differences present in the non-draft baseline port (the
+  preview reference uses explicit WMMA fragment schedules not reproduced
+  instruction-for-instruction). The archived preview reference was exercised
+  through a copied checkout to avoid editing `~/workspace`.
