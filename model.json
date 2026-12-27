@@ -22,11 +22,6 @@
       "kind": "hf",
       "repository": "Qwen/Qwen4-35B-A3B",
       "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"
-    },
-    "draft": {
-      "kind": "hf",
-      "repository": "RadixArk/Qwen4-35B-A3B-Dflash2",
-      "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
     }
   },
   "programs": {
@@ -34,11 +29,35 @@
       "directory": "program/model",
       "inputs": [
         {
+          "path": "program/service/qwen_sparse/prepare.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen4/chat_v2.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            }
+          ]
+        },
+        {
           "path": "program/model/identity.cxx",
           "format": "cxx",
           "data": [
             {
-              "path": "program/model/model.h"
+              "path": "program/model/weights.loom"
             }
           ]
         }
@@ -72,11 +91,780 @@
           ]
         },
         {
+          "path": "program/model/linear.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/attention.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/experts.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            },
+            {
+              "path": "program/model/ple.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/head.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/prepare.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/mix.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            },
+            {
+              "path": "program/model/qwen4_recurrent.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/recurrent.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            },
+            {
+              "path": "program/model/qwen4_recurrent.h"
+            }
+          ]
+        },
+        {
           "path": "program/model/ple.cxx",
           "format": "cxx",
           "data": [
             {
               "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/ple.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/ple_extra.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/ple.h"
+            }
+          ]
+        },
+        "program/model/qwen4_templates.loom",
+        "program/model/ple_decode.loom",
+        "program/parameter/bf16_panels.loom",
+        {
+          "path": "motif/linear/floating_expert.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        "program/service/qwen_sparse/decode.loom",
+        {
+          "path": "program/service/qwen_sparse/epoch_dispatch.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/gdn.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/expert_cache.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/work.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/pages.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/capture.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/embedding.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/hyperconnection.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/ple_cache_layout.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/ple.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/ple_cache.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/ple.h"
+            },
+            {
+              "path": "motif/cache/cache.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/ple_cache_lookup.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/ple.h"
+            },
+            {
+              "path": "motif/cache/cache.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/ple_hash.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/ple.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/ple_consumer.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/ple.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/ple_epoch.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/ple.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/qsa_attention.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/qsa_cohorts.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/qsa_epoch.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/qsa_indexer.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/qsa_matrix.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/qsa_rotary.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/qsa_score_tiled.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/qsa_selection.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/qsa_split_attention.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen_sparse/split.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen3_8/storage.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen3_8/encode.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen3_8/epoch.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen3_8/epoch_target.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen3_8/speculation.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen3_8/media.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen3_8/publish.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/publication.h"
+            },
+            {
+              "path": "motif/motif.h"
+            }
+          ],
+          "options": [
+            "cxx:'I=../../..'"
+          ]
+        },
+        {
+          "path": "program/service/qwen3_8/chat_policy.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            }
+          ]
+        },
+        {
+          "path": "program/service/qwen4/chat_qwen4.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/service.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/sequence/qwen3_8/input.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/sequence/qwen3_8/span.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/sequence/qwen3_8/packet.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/sequence/qwen3_8/feedback.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/sequence/qwen3_8/continuation.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/sequence/cache.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/tensor/gated_delta.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/tensor/expert_cache.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/tensor/expert_routes.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/tensor/sampling.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/tensor/random.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/motif.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/attention/qsa/cohort.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/attention/qsa/matrix.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/attention/qsa/selection.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/attention/qsa/split.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/attention/qsa/qsa.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/cache/file_rows.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/cache/cache.h"
+            }
+          ]
+        },
+        {
+          "path": "motif/cache/cohort.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "motif/cache/cache.h"
             }
           ]
         }
@@ -241,14 +1029,6 @@
                 {
                   "path": "ple/model-00011-of-00033.safetensors",
                   "origin": "@checkpoint/model-00011-of-00033.safetensors"
-                }
-              ]
-            },
-            "draft": {
-              "files": [
-                {
-                  "path": "draft.safetensors",
-                  "origin": "@draft/model.safetensors"
                 }
               ]
             }

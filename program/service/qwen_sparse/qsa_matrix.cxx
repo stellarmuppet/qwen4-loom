@@ -1,0 +1,79 @@
+// Ported from the Qwen4 Loom preview program/text/qwen_sparse/qsa_matrix.loom
+// (Copyright 2026 AMD ROCm Software). SPDX-License-Identifier: MIT
+//
+// Cohort attention entry point. Each nonempty cohort resolves its cache origin,
+// page map, and descriptor union once and applies both KV heads.
+
+#include "../service.h"
+
+#include "../../../motif/attention/qsa/qsa.h"
+
+void qsa_cohort_attention_apply(Offset key_origin, Offset value_origin,
+                                Bytes epoch, Bytes rows, Bytes queries,
+                                Bytes gates, Bytes arena, Bytes cohorts,
+                                Bytes output) {
+  Index tokens = flash_next_token_count;
+  Index capacity = flash_next_context_capacity;
+  Index pool = flash_next_pool_capacity;
+  Index group_count = qsa_cohort_extent(epoch);
+  Index c0{0};
+  Index c1{1};
+  Index c2{2};
+  Index c4{4};
+  for (Index group = c0; group < group_count; group = group + c1) {
+    QsaCohortViews views = qsa_cohort_views(cohorts, group);
+    auto header = views.header;
+    auto descriptors = views.records;
+    int count_word = loom::view::load(header, Index{3});
+    int c0_word = 0;
+    bool active = count_word != c0_word;
+    if (active) {
+      Index count_value = loom::index::cast(count_word);
+      Index count = count_value;
+      loom::assume(loom::predicate::range(count, 4, 2052));
+      loom::assume(loom::predicate::multiple_of(count, 4));
+      int begin_word = loom::view::load(header, Index{0});
+      int length_word = loom::view::load(header, Index{1});
+      int row_word = loom::view::load(header, Index{2});
+      Index begin_value = loom::index::cast(begin_word);
+      Index begin = begin_value;
+      loom::assume(loom::predicate::range(begin, 0, 32767));
+      loom::assume(loom::predicate::lt(begin, tokens));
+      Index length_value = loom::index::cast(length_word);
+      Index length = length_value;
+      loom::assume(loom::predicate::range(length, 1, 4));
+      Index row_value = loom::index::cast(row_word);
+      Index resident_row = row_value;
+      loom::assume(loom::predicate::range(resident_row, 0, 2147483647));
+      Offset key_base =
+          qsa_flash_next_cache_origin(rows, resident_row, key_origin);
+      Offset value_base =
+          qsa_flash_next_cache_origin(rows, resident_row, value_origin);
+      Offset map_origin = qwen38_row_kv_map_origin(rows, resident_row);
+      QwenDimensions dims = qwen_dimensions();
+      Index heads = dims.query_heads;
+      for (Index head = c0; head < c2; head = head + c1) {
+        qsa_matrix_apply_head(tokens, heads, head, begin, length, count,
+                              descriptors, capacity, pool, rows, map_origin,
+                              arena, key_base, value_base, queries, gates,
+                              output);
+      }
+    }
+  }
+}
+
+static loom::kernel::configuration configure_cohort_attention(
+    Index cohort_tokens) {
+  Index groups = loom::index::ugt(cohort_tokens, Index{0}) ? Index{1}
+                                                           : Index{0};
+  return {{loom::index::cast<unsigned>(groups), 1u, 1u}, {1u, 1u, 1u}};
+}
+
+[[loom::kernel(configure_cohort_attention),
+  loom::symbol("qsa_cohort_attention")]]
+void qsa_cohort_attention(Offset key_origin, Offset value_origin, Bytes epoch,
+                          Bytes rows, Bytes queries, Bytes gates, Bytes arena,
+                          Bytes cohorts, Bytes output) {
+  qsa_cohort_attention_apply(key_origin, value_origin, epoch, rows, queries,
+                             gates, arena, cohorts, output);
+}

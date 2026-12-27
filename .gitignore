@@ -21,3 +21,4 @@
 *.loombc
 __pycache__/
 *.pyc
+/ple/

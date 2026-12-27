@@ -33,6 +33,17 @@ Transformers `Qwen4Moe` modeling/masking implementation. `tools/qwen4_oracle.py`
 adapts the segment-based chat encoding semantics from `encoding_qwen4.py`
 (Apache-2.0) as a development-only reference oracle.
 
+Several Loom helper sources and motifs are adapted from the archived Qwen4
+preview package (`ROCm/hrx-loom-library` `users/benvanik/qwen-sparse-preview` @
+`3ba5ed1d`, MIT-licensed, `Copyright 2026 AMD ROCm Software`) and from the
+owned sibling port `sources/qwen3-coder-next` (Apache-2.0). Adapted files keep
+their original MIT/Apache headers; new files are Apache-2.0. The Loom IR files
+kept in this package (`program/model/weights.loom`,
+`program/parameter/bf16_panels.loom`, and the small HAL file-window helper) are
+retained because the runtime parameter-policy/HAL-file loader consumes Loom
+source/IR rather than C++ (same rationale as `qwen3-coder-next`'s
+`weights.loom` and command program).
+
 The package targets the Loom text service ABI from `ROCm/hrx-system` at
 `ca2bea57ff`, plus the C++ frontend facade commit `ad1e21cf40` on
 `stellarmuppet/hrx-system` branch `main`. New files in this repository are

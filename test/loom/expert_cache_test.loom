@@ -1,0 +1,532 @@
+// Copyright 2026 stellarmuppet
+// SPDX-License-Identifier: Apache-2.0
+//
+// MRU expert-cache route planning, native FP8 record fill, spill slots,
+// retained-cache hits, and commit publication.
+
+kernel.decl @qwen4_cache_routes_local() launch(%workspace: buffer, %state_origin: offset, %span: buffer, %ids: buffer, %ranks: buffer, %tasks: buffer)
+
+kernel.decl @qwen4_cache_fill_local() launch(%state_origin: offset, %gate_origin: offset, %up_origin: offset, %down_origin: offset, %gate_bytes: offset, %down_bytes: offset, %workspace: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %spill_g: buffer, %spill_u: buffer, %spill_d: buffer, %split: index)
+
+kernel.decl @qwen4_cache_commit() launch(%workspace: buffer, %state_origin: offset, %commit: i1)
+
+kernel.def @setup_cache_case() {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%threads, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%span: buffer, %ids: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %tokens: index) {
+  %origin = index.constant 0 : offset
+  %spanv = buffer.view %span[%origin] : buffer -> view<3xi32>
+  %tokens32 = index.cast %tokens : index to i32
+  %zero = scalar.constant 0 : i32
+  view.store %tokens32, %spanv[0] : i32, view<3xi32>
+  view.store %zero, %spanv[1] : i32, view<3xi32>
+  view.store %zero, %spanv[2] : i32, view<3xi32>
+  %thread = kernel.workgroup.id<x> : index
+  %id32 = index.cast %thread : index to i32
+  %idsv = buffer.view %ids[%origin] : buffer -> view<3072xi32>
+  view.store %id32, %idsv[%thread] : i32, view<3072xi32>
+  %bank_g = buffer.view %src_g[%origin] : buffer -> view<256x16xi32>
+  %bank_u = buffer.view %src_u[%origin] : buffer -> view<256x16xi32>
+  %bank_d = buffer.view %src_d[%origin] : buffer -> view<256x16xi32>
+  %g_base = scalar.constant 1000 : i32
+  %u_base = scalar.constant 2000 : i32
+  %d_base = scalar.constant 3000 : i32
+  %g_val = scalar.addi %g_base, %id32 : i32
+  %u_val = scalar.addi %u_base, %id32 : i32
+  %d_val = scalar.addi %d_base, %id32 : i32
+  %z = index.constant 0 : index
+  %c1_index = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  scf.for %i = [%z to %c16 step %c1_index] {
+    view.store %g_val, %bank_g[%thread, %i] : i32, view<256x16xi32>
+    view.store %u_val, %bank_u[%thread, %i] : i32, view<256x16xi32>
+    view.store %d_val, %bank_d[%thread, %i] : i32, view<256x16xi32>
+  }
+  kernel.return
+}
+
+kernel.def @poison_source_banks() {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%threads, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%src_g: buffer, %src_u: buffer, %src_d: buffer) {
+  %origin = index.constant 0 : offset
+  %thread = kernel.workgroup.id<x> : index
+  %bank_g = buffer.view %src_g[%origin] : buffer -> view<256x16xi32>
+  %bank_u = buffer.view %src_u[%origin] : buffer -> view<256x16xi32>
+  %bank_d = buffer.view %src_d[%origin] : buffer -> view<256x16xi32>
+  %poison = scalar.constant 7777 : i32
+  view.store %poison, %bank_g[%thread, 0] : i32, view<256x16xi32>
+  view.store %poison, %bank_u[%thread, 0] : i32, view<256x16xi32>
+  view.store %poison, %bank_d[%thread, 0] : i32, view<256x16xi32>
+  kernel.return
+}
+
+kernel.def @summarize_small() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%workspace: buffer, %tasks: buffer, %summary: buffer) {
+  %origin = index.constant 0 : offset
+  %w = buffer.view %workspace[%origin] : buffer -> view<10624xi32>
+  %t = buffer.view %tasks[%origin] : buffer -> view<20065xi32>
+  %s = buffer.view %summary[%origin] : buffer -> view<16xi32>
+  %w0 = view.load %w[0] : view<10624xi32> -> i32
+  %w1 = view.load %w[1] : view<10624xi32> -> i32
+  %w258 = view.load %w[258] : view<10624xi32> -> i32
+  %w259 = view.load %w[259] : view<10624xi32> -> i32
+  %w265 = view.load %w[265] : view<10624xi32> -> i32
+  %t0 = view.load %t[0] : view<20065xi32> -> i32
+  %t1 = view.load %t[1] : view<20065xi32> -> i32
+  %t2 = view.load %t[2] : view<20065xi32> -> i32
+  %t3 = view.load %t[3] : view<20065xi32> -> i32
+  %t463 = view.load %t[463] : view<20065xi32> -> i32
+  %t464 = view.load %t[464] : view<20065xi32> -> i32
+  %t465 = view.load %t[465] : view<20065xi32> -> i32
+  %g0 = view.load %w[1024] : view<10624xi32> -> i32
+  %g7 = view.load %w[1136] : view<10624xi32> -> i32
+  %u7 = view.load %w[4336] : view<10624xi32> -> i32
+  %d7 = view.load %w[7536] : view<10624xi32> -> i32
+  view.store %w0, %s[0] : i32, view<16xi32>
+  view.store %w1, %s[1] : i32, view<16xi32>
+  view.store %w258, %s[2] : i32, view<16xi32>
+  view.store %w259, %s[3] : i32, view<16xi32>
+  view.store %w265, %s[4] : i32, view<16xi32>
+  view.store %t0, %s[5] : i32, view<16xi32>
+  view.store %t1, %s[6] : i32, view<16xi32>
+  view.store %t2, %s[7] : i32, view<16xi32>
+  view.store %t3, %s[8] : i32, view<16xi32>
+  view.store %t463, %s[9] : i32, view<16xi32>
+  view.store %t464, %s[10] : i32, view<16xi32>
+  view.store %t465, %s[11] : i32, view<16xi32>
+  view.store %g0, %s[12] : i32, view<16xi32>
+  view.store %g7, %s[13] : i32, view<16xi32>
+  view.store %u7, %s[14] : i32, view<16xi32>
+  view.store %d7, %s[15] : i32, view<16xi32>
+  kernel.return
+}
+
+kernel.def @summarize_spill() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%workspace: buffer, %tasks: buffer, %spill_g: buffer, %spill_u: buffer, %spill_d: buffer, %summary: buffer) {
+  %origin = index.constant 0 : offset
+  %w = buffer.view %workspace[%origin] : buffer -> view<10624xi32>
+  %t = buffer.view %tasks[%origin] : buffer -> view<20065xi32>
+  %sg = buffer.view %spill_g[%origin] : buffer -> view<256x16xi32>
+  %su = buffer.view %spill_u[%origin] : buffer -> view<256x16xi32>
+  %sd = buffer.view %spill_d[%origin] : buffer -> view<256x16xi32>
+  %s = buffer.view %summary[%origin] : buffer -> view<24xi32>
+  %w0 = view.load %w[0] : view<10624xi32> -> i32
+  %w1 = view.load %w[1] : view<10624xi32> -> i32
+  %w458 = view.load %w[458] : view<10624xi32> -> i32
+  %w513 = view.load %w[513] : view<10624xi32> -> i32
+  %t0 = view.load %t[0] : view<20065xi32> -> i32
+  %t1 = view.load %t[1] : view<20065xi32> -> i32
+  %t2 = view.load %t[2] : view<20065xi32> -> i32
+  %t3 = view.load %t[3] : view<20065xi32> -> i32
+  %t16831 = view.load %t[16831] : view<20065xi32> -> i32
+  %t16832 = view.load %t[16832] : view<20065xi32> -> i32
+  %t16833 = view.load %t[16833] : view<20065xi32> -> i32
+  %g0 = view.load %w[1024] : view<10624xi32> -> i32
+  %g199 = view.load %w[4208] : view<10624xi32> -> i32
+  %u199 = view.load %w[7408] : view<10624xi32> -> i32
+  %d199 = view.load %w[10608] : view<10624xi32> -> i32
+  %sg0 = view.load %sg[0, 0] : view<256x16xi32> -> i32
+  %sg55 = view.load %sg[55, 0] : view<256x16xi32> -> i32
+  %su0 = view.load %su[0, 0] : view<256x16xi32> -> i32
+  %su55 = view.load %su[55, 0] : view<256x16xi32> -> i32
+  %sd0 = view.load %sd[0, 0] : view<256x16xi32> -> i32
+  %sd55 = view.load %sd[55, 0] : view<256x16xi32> -> i32
+  view.store %w0, %s[0] : i32, view<24xi32>
+  view.store %w1, %s[1] : i32, view<24xi32>
+  view.store %w458, %s[2] : i32, view<24xi32>
+  view.store %w513, %s[3] : i32, view<24xi32>
+  view.store %t0, %s[4] : i32, view<24xi32>
+  view.store %t1, %s[5] : i32, view<24xi32>
+  view.store %t2, %s[6] : i32, view<24xi32>
+  view.store %t3, %s[7] : i32, view<24xi32>
+  view.store %t16831, %s[8] : i32, view<24xi32>
+  view.store %t16832, %s[9] : i32, view<24xi32>
+  view.store %t16833, %s[10] : i32, view<24xi32>
+  view.store %g0, %s[11] : i32, view<24xi32>
+  view.store %g199, %s[12] : i32, view<24xi32>
+  view.store %u199, %s[13] : i32, view<24xi32>
+  view.store %d199, %s[14] : i32, view<24xi32>
+  view.store %sg0, %s[15] : i32, view<24xi32>
+  view.store %sg55, %s[16] : i32, view<24xi32>
+  view.store %su0, %s[17] : i32, view<24xi32>
+  view.store %su55, %s[18] : i32, view<24xi32>
+  view.store %sd0, %s[19] : i32, view<24xi32>
+  view.store %sd55, %s[20] : i32, view<24xi32>
+  %s21 = scalar.constant 0 : i32
+  view.store %s21, %s[21] : i32, view<24xi32>
+  view.store %s21, %s[22] : i32, view<24xi32>
+  view.store %s21, %s[23] : i32, view<24xi32>
+  kernel.return
+}
+
+kernel.def @expected_small_miss() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%out: buffer) {
+  %origin = index.constant 0 : offset
+  %s = buffer.view %out[%origin] : buffer -> view<16xi32>
+  %k1 = scalar.constant 0 : i32
+  view.store %k1, %s[0] : i32, view<16xi32>
+  %k2 = scalar.constant 8 : i32
+  view.store %k2, %s[1] : i32, view<16xi32>
+  %k3 = scalar.constant 0 : i32
+  view.store %k3, %s[2] : i32, view<16xi32>
+  %k4 = scalar.constant 1025 : i32
+  view.store %k4, %s[3] : i32, view<16xi32>
+  %k5 = scalar.constant 7175 : i32
+  view.store %k5, %s[4] : i32, view<16xi32>
+  %k6 = scalar.constant 8 : i32
+  view.store %k6, %s[5] : i32, view<16xi32>
+  %k7 = scalar.constant 0 : i32
+  view.store %k7, %s[6] : i32, view<16xi32>
+  %k8 = scalar.constant 1 : i32
+  view.store %k8, %s[7] : i32, view<16xi32>
+  %k9 = scalar.constant 0 : i32
+  view.store %k9, %s[8] : i32, view<16xi32>
+  %k10 = scalar.constant 7 : i32
+  view.store %k10, %s[9] : i32, view<16xi32>
+  %k11 = scalar.constant 1 : i32
+  view.store %k11, %s[10] : i32, view<16xi32>
+  %k12 = scalar.constant 7 : i32
+  view.store %k12, %s[11] : i32, view<16xi32>
+  %k13 = scalar.constant 0 : i32
+  view.store %k13, %s[12] : i32, view<16xi32>
+  %k14 = scalar.constant 0 : i32
+  view.store %k14, %s[13] : i32, view<16xi32>
+  %k15 = scalar.constant 0 : i32
+  view.store %k15, %s[14] : i32, view<16xi32>
+  %k16 = scalar.constant 0 : i32
+  view.store %k16, %s[15] : i32, view<16xi32>
+  kernel.return
+}
+
+kernel.def @expected_small_filled() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%out: buffer) {
+  %origin = index.constant 0 : offset
+  %s = buffer.view %out[%origin] : buffer -> view<16xi32>
+  %k17 = scalar.constant 0 : i32
+  view.store %k17, %s[0] : i32, view<16xi32>
+  %k18 = scalar.constant 8 : i32
+  view.store %k18, %s[1] : i32, view<16xi32>
+  %k19 = scalar.constant 0 : i32
+  view.store %k19, %s[2] : i32, view<16xi32>
+  %k20 = scalar.constant 1025 : i32
+  view.store %k20, %s[3] : i32, view<16xi32>
+  %k21 = scalar.constant 7175 : i32
+  view.store %k21, %s[4] : i32, view<16xi32>
+  %k22 = scalar.constant 8 : i32
+  view.store %k22, %s[5] : i32, view<16xi32>
+  %k23 = scalar.constant 0 : i32
+  view.store %k23, %s[6] : i32, view<16xi32>
+  %k24 = scalar.constant 1 : i32
+  view.store %k24, %s[7] : i32, view<16xi32>
+  %k25 = scalar.constant 0 : i32
+  view.store %k25, %s[8] : i32, view<16xi32>
+  %k26 = scalar.constant 7 : i32
+  view.store %k26, %s[9] : i32, view<16xi32>
+  %k27 = scalar.constant 1 : i32
+  view.store %k27, %s[10] : i32, view<16xi32>
+  %k28 = scalar.constant 7 : i32
+  view.store %k28, %s[11] : i32, view<16xi32>
+  %k29 = scalar.constant 1000 : i32
+  view.store %k29, %s[12] : i32, view<16xi32>
+  %k30 = scalar.constant 1007 : i32
+  view.store %k30, %s[13] : i32, view<16xi32>
+  %k31 = scalar.constant 2007 : i32
+  view.store %k31, %s[14] : i32, view<16xi32>
+  %k32 = scalar.constant 3007 : i32
+  view.store %k32, %s[15] : i32, view<16xi32>
+  kernel.return
+}
+
+kernel.def @expected_small_committed() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%out: buffer) {
+  %origin = index.constant 0 : offset
+  %s = buffer.view %out[%origin] : buffer -> view<16xi32>
+  %k33 = scalar.constant 1 : i32
+  view.store %k33, %s[0] : i32, view<16xi32>
+  %k34 = scalar.constant 8 : i32
+  view.store %k34, %s[1] : i32, view<16xi32>
+  %k35 = scalar.constant 0 : i32
+  view.store %k35, %s[2] : i32, view<16xi32>
+  %k36 = scalar.constant 1025 : i32
+  view.store %k36, %s[3] : i32, view<16xi32>
+  %k37 = scalar.constant 7175 : i32
+  view.store %k37, %s[4] : i32, view<16xi32>
+  %k38 = scalar.constant 8 : i32
+  view.store %k38, %s[5] : i32, view<16xi32>
+  %k39 = scalar.constant 0 : i32
+  view.store %k39, %s[6] : i32, view<16xi32>
+  %k40 = scalar.constant 1 : i32
+  view.store %k40, %s[7] : i32, view<16xi32>
+  %k41 = scalar.constant 0 : i32
+  view.store %k41, %s[8] : i32, view<16xi32>
+  %k42 = scalar.constant 7 : i32
+  view.store %k42, %s[9] : i32, view<16xi32>
+  %k43 = scalar.constant 1 : i32
+  view.store %k43, %s[10] : i32, view<16xi32>
+  %k44 = scalar.constant 7 : i32
+  view.store %k44, %s[11] : i32, view<16xi32>
+  %k45 = scalar.constant 1000 : i32
+  view.store %k45, %s[12] : i32, view<16xi32>
+  %k46 = scalar.constant 1007 : i32
+  view.store %k46, %s[13] : i32, view<16xi32>
+  %k47 = scalar.constant 2007 : i32
+  view.store %k47, %s[14] : i32, view<16xi32>
+  %k48 = scalar.constant 3007 : i32
+  view.store %k48, %s[15] : i32, view<16xi32>
+  kernel.return
+}
+
+kernel.def @expected_small_hit() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%out: buffer) {
+  %origin = index.constant 0 : offset
+  %s = buffer.view %out[%origin] : buffer -> view<16xi32>
+  %k49 = scalar.constant 1 : i32
+  view.store %k49, %s[0] : i32, view<16xi32>
+  %k50 = scalar.constant 0 : i32
+  view.store %k50, %s[1] : i32, view<16xi32>
+  %k51 = scalar.constant 0 : i32
+  view.store %k51, %s[2] : i32, view<16xi32>
+  %k52 = scalar.constant 1025 : i32
+  view.store %k52, %s[3] : i32, view<16xi32>
+  %k53 = scalar.constant 7175 : i32
+  view.store %k53, %s[4] : i32, view<16xi32>
+  %k54 = scalar.constant 8 : i32
+  view.store %k54, %s[5] : i32, view<16xi32>
+  %k55 = scalar.constant 0 : i32
+  view.store %k55, %s[6] : i32, view<16xi32>
+  %k56 = scalar.constant 1 : i32
+  view.store %k56, %s[7] : i32, view<16xi32>
+  %k57 = scalar.constant 0 : i32
+  view.store %k57, %s[8] : i32, view<16xi32>
+  %k58 = scalar.constant 7 : i32
+  view.store %k58, %s[9] : i32, view<16xi32>
+  %k59 = scalar.constant 1 : i32
+  view.store %k59, %s[10] : i32, view<16xi32>
+  %k60 = scalar.constant 7 : i32
+  view.store %k60, %s[11] : i32, view<16xi32>
+  %k61 = scalar.constant 1000 : i32
+  view.store %k61, %s[12] : i32, view<16xi32>
+  %k62 = scalar.constant 1007 : i32
+  view.store %k62, %s[13] : i32, view<16xi32>
+  %k63 = scalar.constant 2007 : i32
+  view.store %k63, %s[14] : i32, view<16xi32>
+  %k64 = scalar.constant 3007 : i32
+  view.store %k64, %s[15] : i32, view<16xi32>
+  kernel.return
+}
+
+kernel.def @expected_spill_filled() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%out: buffer) {
+  %origin = index.constant 0 : offset
+  %s = buffer.view %out[%origin] : buffer -> view<24xi32>
+  %k65 = scalar.constant 0 : i32
+  view.store %k65, %s[0] : i32, view<24xi32>
+  %k66 = scalar.constant 256 : i32
+  view.store %k66, %s[1] : i32, view<24xi32>
+  %k67 = scalar.constant 205000 : i32
+  view.store %k67, %s[2] : i32, view<24xi32>
+  %k68 = scalar.constant 261375 : i32
+  view.store %k68, %s[3] : i32, view<24xi32>
+  %k69 = scalar.constant 256 : i32
+  view.store %k69, %s[4] : i32, view<24xi32>
+  %k70 = scalar.constant 0 : i32
+  view.store %k70, %s[5] : i32, view<24xi32>
+  %k71 = scalar.constant 1 : i32
+  view.store %k71, %s[6] : i32, view<24xi32>
+  %k72 = scalar.constant 0 : i32
+  view.store %k72, %s[7] : i32, view<24xi32>
+  %k73 = scalar.constant 255 : i32
+  view.store %k73, %s[8] : i32, view<24xi32>
+  %k74 = scalar.constant 1 : i32
+  view.store %k74, %s[9] : i32, view<24xi32>
+  %k75 = scalar.constant 255 : i32
+  view.store %k75, %s[10] : i32, view<24xi32>
+  %k76 = scalar.constant 1000 : i32
+  view.store %k76, %s[11] : i32, view<24xi32>
+  %k77 = scalar.constant 1199 : i32
+  view.store %k77, %s[12] : i32, view<24xi32>
+  %k78 = scalar.constant 2199 : i32
+  view.store %k78, %s[13] : i32, view<24xi32>
+  %k79 = scalar.constant 3199 : i32
+  view.store %k79, %s[14] : i32, view<24xi32>
+  %k80 = scalar.constant 1200 : i32
+  view.store %k80, %s[15] : i32, view<24xi32>
+  %k81 = scalar.constant 1255 : i32
+  view.store %k81, %s[16] : i32, view<24xi32>
+  %k82 = scalar.constant 2200 : i32
+  view.store %k82, %s[17] : i32, view<24xi32>
+  %k83 = scalar.constant 2255 : i32
+  view.store %k83, %s[18] : i32, view<24xi32>
+  %k84 = scalar.constant 3200 : i32
+  view.store %k84, %s[19] : i32, view<24xi32>
+  %k85 = scalar.constant 3255 : i32
+  view.store %k85, %s[20] : i32, view<24xi32>
+  %k86 = scalar.constant 0 : i32
+  view.store %k86, %s[21] : i32, view<24xi32>
+  %k87 = scalar.constant 0 : i32
+  view.store %k87, %s[22] : i32, view<24xi32>
+  %k88 = scalar.constant 0 : i32
+  view.store %k88, %s[23] : i32, view<24xi32>
+  kernel.return
+}
+
+kernel.def @expected_spill_committed() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%out: buffer) {
+  %origin = index.constant 0 : offset
+  %s = buffer.view %out[%origin] : buffer -> view<24xi32>
+  %k89 = scalar.constant 1 : i32
+  view.store %k89, %s[0] : i32, view<24xi32>
+  %k90 = scalar.constant 256 : i32
+  view.store %k90, %s[1] : i32, view<24xi32>
+  %k91 = scalar.constant 205000 : i32
+  view.store %k91, %s[2] : i32, view<24xi32>
+  %k92 = scalar.constant 261375 : i32
+  view.store %k92, %s[3] : i32, view<24xi32>
+  %k93 = scalar.constant 256 : i32
+  view.store %k93, %s[4] : i32, view<24xi32>
+  %k94 = scalar.constant 0 : i32
+  view.store %k94, %s[5] : i32, view<24xi32>
+  %k95 = scalar.constant 1 : i32
+  view.store %k95, %s[6] : i32, view<24xi32>
+  %k96 = scalar.constant 0 : i32
+  view.store %k96, %s[7] : i32, view<24xi32>
+  %k97 = scalar.constant 255 : i32
+  view.store %k97, %s[8] : i32, view<24xi32>
+  %k98 = scalar.constant 1 : i32
+  view.store %k98, %s[9] : i32, view<24xi32>
+  %k99 = scalar.constant 255 : i32
+  view.store %k99, %s[10] : i32, view<24xi32>
+  %k100 = scalar.constant 1000 : i32
+  view.store %k100, %s[11] : i32, view<24xi32>
+  %k101 = scalar.constant 1199 : i32
+  view.store %k101, %s[12] : i32, view<24xi32>
+  %k102 = scalar.constant 2199 : i32
+  view.store %k102, %s[13] : i32, view<24xi32>
+  %k103 = scalar.constant 3199 : i32
+  view.store %k103, %s[14] : i32, view<24xi32>
+  %k104 = scalar.constant 1200 : i32
+  view.store %k104, %s[15] : i32, view<24xi32>
+  %k105 = scalar.constant 1255 : i32
+  view.store %k105, %s[16] : i32, view<24xi32>
+  %k106 = scalar.constant 2200 : i32
+  view.store %k106, %s[17] : i32, view<24xi32>
+  %k107 = scalar.constant 2255 : i32
+  view.store %k107, %s[18] : i32, view<24xi32>
+  %k108 = scalar.constant 3200 : i32
+  view.store %k108, %s[19] : i32, view<24xi32>
+  %k109 = scalar.constant 3255 : i32
+  view.store %k109, %s[20] : i32, view<24xi32>
+  %k110 = scalar.constant 0 : i32
+  view.store %k110, %s[21] : i32, view<24xi32>
+  %k111 = scalar.constant 0 : i32
+  view.store %k111, %s[22] : i32, view<24xi32>
+  %k112 = scalar.constant 0 : i32
+  view.store %k112, %s[23] : i32, view<24xi32>
+  kernel.return
+}
+
+check.case public @expert_cache_miss_hit_commit {
+  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
+  %span = check.generate.fill value(0) : tensor<3xi32>
+  %ids = check.generate.fill value(0) : tensor<3072xi32>
+  %ranks = check.generate.fill value(0) : tensor<3072xi32>
+  %tasks = check.generate.fill value(0) : tensor<20065xi32>
+  %workspace = check.generate.fill value(0) : tensor<10624xi32>
+  %src_g = check.generate.fill value(0) : tensor<256x16xi32>
+  %src_u = check.generate.fill value(0) : tensor<256x16xi32>
+  %src_d = check.generate.fill value(0) : tensor<256x16xi32>
+  %spill_g = check.generate.fill value(0) : tensor<256x16xi32>
+  %spill_u = check.generate.fill value(0) : tensor<256x16xi32>
+  %spill_d = check.generate.fill value(0) : tensor<256x16xi32>
+  %one = check.literal value(1) : index
+  kernel.launch @setup_cache_case(%span, %ids, %src_g, %src_u, %src_d, %one) : (tensor<3xi32>, tensor<3072xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, index)
+  %origin = check.literal value(0) : offset
+  kernel.launch @qwen4_cache_routes_local(%workspace, %origin, %span, %ids, %ranks, %tasks) : (tensor<10624xi32>, offset, tensor<3xi32>, tensor<3072xi32>, tensor<3072xi32>, tensor<20065xi32>)
+  %summary = check.generate.fill value(-1) : tensor<16xi32>
+  kernel.launch @summarize_small(%workspace, %tasks, %summary) : (tensor<10624xi32>, tensor<20065xi32>, tensor<16xi32>)
+  %expected = check.generate.fill value(-1) : tensor<16xi32>
+  kernel.launch @expected_small_miss(%expected) : (tensor<16xi32>)
+  check.expect.bitwise actual(%summary) expected(%expected) : tensor<16xi32>
+
+  %gate_origin = check.literal value(4096) : offset
+  %up_origin = check.literal value(16896) : offset
+  %down_origin = check.literal value(29696) : offset
+  %bytes = check.literal value(64) : offset
+  %split = check.literal value(200) : index
+  kernel.launch @qwen4_cache_fill_local(%origin, %gate_origin, %up_origin, %down_origin, %bytes, %bytes, %workspace, %src_g, %src_u, %src_d, %spill_g, %spill_u, %spill_d, %split) : (offset, offset, offset, offset, offset, offset, tensor<10624xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, index)
+  kernel.launch @summarize_small(%workspace, %tasks, %summary) : (tensor<10624xi32>, tensor<20065xi32>, tensor<16xi32>)
+  kernel.launch @expected_small_filled(%expected) : (tensor<16xi32>)
+  check.expect.bitwise actual(%summary) expected(%expected) : tensor<16xi32>
+
+  %commit = check.literal value(1) : i1
+  kernel.launch @qwen4_cache_commit(%workspace, %origin, %commit) : (tensor<10624xi32>, offset, i1)
+  kernel.launch @summarize_small(%workspace, %tasks, %summary) : (tensor<10624xi32>, tensor<20065xi32>, tensor<16xi32>)
+  kernel.launch @expected_small_committed(%expected) : (tensor<16xi32>)
+  check.expect.bitwise actual(%summary) expected(%expected) : tensor<16xi32>
+
+  // A complete hit must not refill any record even if the host source banks
+  // changed underneath the directory.
+  kernel.launch @qwen4_cache_routes_local(%workspace, %origin, %span, %ids, %ranks, %tasks) : (tensor<10624xi32>, offset, tensor<3xi32>, tensor<3072xi32>, tensor<3072xi32>, tensor<20065xi32>)
+  kernel.launch @poison_source_banks(%src_g, %src_u, %src_d) : (tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>)
+  kernel.launch @qwen4_cache_fill_local(%origin, %gate_origin, %up_origin, %down_origin, %bytes, %bytes, %workspace, %src_g, %src_u, %src_d, %spill_g, %spill_u, %spill_d, %split) : (offset, offset, offset, offset, offset, offset, tensor<10624xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, index)
+  kernel.launch @summarize_small(%workspace, %tasks, %summary) : (tensor<10624xi32>, tensor<20065xi32>, tensor<16xi32>)
+  kernel.launch @expected_small_hit(%expected) : (tensor<16xi32>)
+  check.expect.bitwise actual(%summary) expected(%expected) : tensor<16xi32>
+  check.return
+}
+
+check.case public @expert_cache_spill_and_commit {
+  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
+  %span = check.generate.fill value(0) : tensor<3xi32>
+  %ids = check.generate.fill value(0) : tensor<3072xi32>
+  %ranks = check.generate.fill value(0) : tensor<3072xi32>
+  %tasks = check.generate.fill value(0) : tensor<20065xi32>
+  %workspace = check.generate.fill value(0) : tensor<10624xi32>
+  %src_g = check.generate.fill value(0) : tensor<256x16xi32>
+  %src_u = check.generate.fill value(0) : tensor<256x16xi32>
+  %src_d = check.generate.fill value(0) : tensor<256x16xi32>
+  %spill_g = check.generate.fill value(0) : tensor<256x16xi32>
+  %spill_u = check.generate.fill value(0) : tensor<256x16xi32>
+  %spill_d = check.generate.fill value(0) : tensor<256x16xi32>
+  %tokens = check.literal value(32) : index
+  kernel.launch @setup_cache_case(%span, %ids, %src_g, %src_u, %src_d, %tokens) : (tensor<3xi32>, tensor<3072xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, index)
+  %origin = check.literal value(0) : offset
+  kernel.launch @qwen4_cache_routes_local(%workspace, %origin, %span, %ids, %ranks, %tasks) : (tensor<10624xi32>, offset, tensor<3xi32>, tensor<3072xi32>, tensor<3072xi32>, tensor<20065xi32>)
+  %gate_origin = check.literal value(4096) : offset
+  %up_origin = check.literal value(16896) : offset
+  %down_origin = check.literal value(29696) : offset
+  %bytes = check.literal value(64) : offset
+  %split = check.literal value(200) : index
+  kernel.launch @qwen4_cache_fill_local(%origin, %gate_origin, %up_origin, %down_origin, %bytes, %bytes, %workspace, %src_g, %src_u, %src_d, %spill_g, %spill_u, %spill_d, %split) : (offset, offset, offset, offset, offset, offset, tensor<10624xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, index)
+  %summary = check.generate.fill value(-1) : tensor<24xi32>
+  kernel.launch @summarize_spill(%workspace, %tasks, %spill_g, %spill_u, %spill_d, %summary) : (tensor<10624xi32>, tensor<20065xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<24xi32>)
+  %expected = check.generate.fill value(-1) : tensor<24xi32>
+  kernel.launch @expected_spill_filled(%expected) : (tensor<24xi32>)
+  check.expect.bitwise actual(%summary) expected(%expected) : tensor<24xi32>
+
+  %commit = check.literal value(1) : i1
+  kernel.launch @qwen4_cache_commit(%workspace, %origin, %commit) : (tensor<10624xi32>, offset, i1)
+  kernel.launch @summarize_spill(%workspace, %tasks, %spill_g, %spill_u, %spill_d, %summary) : (tensor<10624xi32>, tensor<20065xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<256x16xi32>, tensor<24xi32>)
+  kernel.launch @expected_spill_committed(%expected) : (tensor<24xi32>)
+  check.expect.bitwise actual(%summary) expected(%expected) : tensor<24xi32>
+  check.return
+}

@@ -1,0 +1,98 @@
+// Copyright 2026 stellarmuppet
+// SPDX-License-Identifier: Apache-2.0
+//
+// Native E4M3FN block-scaled routed expert checks: extent, block scale,
+// gate/up SiLU, and down projections with guard rows.
+
+func.decl pure @linear_floating_expert_extent(%fp8: i1, %inputs: index, %outputs: index) -> (offset, offset, offset)
+
+kernel.decl @qwen4_gate_up(%neural_enabled: i1) launch(%format: index, %input: buffer, %tasks: buffer, %gate_weight: buffer, %up_weight: buffer, %output: buffer, %split: index, %spill_weight: buffer, %spill_up: buffer)
+
+kernel.decl @qwen4_down(%neural_enabled: i1) launch(%format: index, %input: buffer, %tasks: buffer, %weight: buffer, %output: buffer, %split: index, %spill_weight: buffer)
+
+kernel.def @setup_tasks_live1() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%tasks: buffer) {
+  %origin = index.constant 0 : offset
+  %c4 = index.constant 4 : offset
+  %header = buffer.view %tasks[%origin] : buffer -> view<1xi32>
+  %record = buffer.view %tasks[%c4] : buffer -> view<66xi32>
+  %one = scalar.constant 1 : i32
+  %zero = scalar.constant 0 : i32
+  view.store %one, %header[0] : i32, view<1xi32>
+  view.store %zero, %record[0] : i32, view<66xi32>
+  view.store %one, %record[1] : i32, view<66xi32>
+  view.store %zero, %record[2] : i32, view<66xi32>
+  kernel.return
+}
+
+kernel.def @setup_scales_ones() {
+  %threads = index.constant 64 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%threads, %threads, %threads) workgroup_size(%c1, %c1, %c1) : index
+} launch(%bank: buffer) {
+  %origin = index.constant 1048576 : offset
+  %scales = buffer.view %bank[%origin] : buffer -> view<64xf32>
+  %thread = kernel.workgroup.id<x> : index
+  %one = scalar.constant 1.0 : f32
+  view.store %one, %scales[%thread] : f32, view<64xf32>
+  kernel.return
+}
+
+check.case public @fp8_extent {
+  %p8 = check.literal value(1) : i1
+  %inputs = check.literal value(2048) : index
+  %outputs = check.literal value(512) : index
+  %codes, %scales, %stride = func.call pure @linear_floating_expert_extent(%p8, %inputs, %outputs) : (i1, index, index) -> (offset, offset, offset)
+  %ec = check.literal value(1048576) : offset
+  %es = check.literal value(256) : offset
+  %et = check.literal value(1048832) : offset
+  check.expect.bitwise actual(%codes) expected(%ec) : offset
+  check.expect.bitwise actual(%scales) expected(%es) : offset
+  check.expect.bitwise actual(%stride) expected(%et) : offset
+  check.return
+}
+
+check.case public @fp8_gate_up_ones {
+  %span = check.generate.fill value(0) : tensor<3xi32>
+  %tasks = check.generate.fill value(0) : tensor<67xi32>
+  kernel.launch @setup_tasks_live1(%tasks) : (tensor<67xi32>)
+  %bank = check.generate.fill value(56) : tensor<1048832xi8>
+  kernel.launch @setup_scales_ones(%bank) : (tensor<1048832xi8>)
+  %input = check.generate.fill value(1.0) : tensor<1x2048xbf16>
+  %hidden_backing = check.generate.fill value(-17.0) : tensor<3072x512xbf16>
+  %hidden = check.tensor.view %hidden_backing offset(0) : tensor<3072x512xbf16> -> tensor<3072x512xbf16>
+  %one = check.literal value(1) : i1
+  %format = check.literal value(0) : index
+  %split = check.literal value(256) : index
+  kernel.launch @qwen4_gate_up[%one](%format, %input, %tasks, %bank, %bank, %hidden, %split, %bank, %bank) : [i1](index, tensor<1x2048xbf16>, tensor<67xi32>, tensor<1048832xi8>, tensor<1048832xi8>, tensor<3072x512xbf16>, index, tensor<1048832xi8>, tensor<1048832xi8>)
+  %actual = check.tensor.view %hidden offset(0) : tensor<3072x512xbf16> -> tensor<1x512xbf16>
+  %expected = check.generate.fill value(4194304.0) : tensor<1x512xbf16>
+  check.expect.bitwise actual(%actual) expected(%expected) : tensor<1x512xbf16>
+  %next = check.tensor.view %hidden offset(1024) : tensor<3072x512xbf16> -> tensor<1x512xbf16>
+  %expected_next = check.generate.fill value(-17.0) : tensor<1x512xbf16>
+  check.expect.bitwise actual(%next) expected(%expected_next) : tensor<1x512xbf16>
+  check.return
+}
+
+check.case public @fp8_down_ones {
+  %tasks = check.generate.fill value(0) : tensor<67xi32>
+  kernel.launch @setup_tasks_live1(%tasks) : (tensor<67xi32>)
+  %bank = check.generate.fill value(56) : tensor<1048832xi8>
+  kernel.launch @setup_scales_ones(%bank) : (tensor<1048832xi8>)
+  %input = check.generate.fill value(4194304.0) : tensor<3072x512xbf16>
+  %out_backing = check.generate.fill value(-17.0) : tensor<3072x2048xbf16>
+  %out = check.tensor.view %out_backing offset(0) : tensor<3072x2048xbf16> -> tensor<3072x2048xbf16>
+  %one = check.literal value(1) : i1
+  %format = check.literal value(0) : index
+  %split = check.literal value(256) : index
+  kernel.launch @qwen4_down[%one](%format, %input, %tasks, %bank, %out, %split, %bank) : [i1](index, tensor<3072x512xbf16>, tensor<67xi32>, tensor<1048832xi8>, tensor<3072x2048xbf16>, index, tensor<1048832xi8>)
+  %actual = check.tensor.view %out offset(0) : tensor<3072x2048xbf16> -> tensor<1x2048xbf16>
+  %expected = check.generate.fill value(2147483648.0) : tensor<1x2048xbf16>
+  check.expect.bitwise actual(%actual) expected(%expected) : tensor<1x2048xbf16>
+  %next = check.tensor.view %out offset(4096) : tensor<3072x2048xbf16> -> tensor<1x2048xbf16>
+  %expected_next = check.generate.fill value(-17.0) : tensor<1x2048xbf16>
+  check.expect.bitwise actual(%next) expected(%expected_next) : tensor<1x2048xbf16>
+  check.return
+}

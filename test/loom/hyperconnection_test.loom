@@ -1,0 +1,146 @@
+// Portable Qwen4 hyper-connection kernel checks (CPU task device).
+// Inputs are constant so the expected BF16/F32 values are exact.
+
+kernel.decl @hc_normalize(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer)
+kernel.decl @hc_down(%active_rows: index) launch(%capacity: index, %epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @hc_down_inject_packed(%active_rows: index) launch(%span: buffer, %normalized: buffer, %down_weight: buffer, %injection_weight: buffer, %lowrank: buffer, %injection: buffer)
+kernel.decl @hc_up_mix(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %mixed: buffer)
+kernel.decl @hc_matrix_up(%active_rows: index) launch(%span: buffer, %normalized: buffer, %input: buffer, %weight: buffer, %output: buffer)
+kernel.decl @hc_combine(%neural_enabled: i1) launch(%span: buffer, %residual: buffer, %projected: buffer, %injection: buffer, %output: buffer)
+kernel.decl @hc_combine_normalize(%live_rows: index) launch(%span: buffer, %residual: buffer, %projected: buffer, %injection: buffer, %gamma: buffer, %output: buffer, %normalized: buffer)
+
+check.case public @hc_normalize_constant {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %residual = check.generate.fill value(1.0) : tensor<384x4x2048xbf16>
+  %gamma = check.generate.fill value(0.5) : tensor<4x2048xf32>
+  %normalized = check.generate.fill value(-17.0) : tensor<384x4x2048xbf16>
+  %enabled = check.literal value(1) : i1
+  %rows = check.literal value(1) : index
+  %capacity = check.literal value(384) : index
+  kernel.launch @hc_normalize[%enabled, %rows](%capacity, %epoch, %residual, %gamma, %normalized) : [i1, index](index, tensor<3xi32>, tensor<384x4x2048xbf16>, tensor<4x2048xf32>, tensor<384x4x2048xbf16>)
+  %row0 = check.tensor.view %normalized offset(0) : tensor<384x4x2048xbf16> -> tensor<1x4x2048xbf16>
+  %guard = check.tensor.view %normalized offset(16384) : tensor<384x4x2048xbf16> -> tensor<383x4x2048xbf16>
+  %expected = check.generate.fill value(0.5) : tensor<1x4x2048xbf16>
+  %expected_guard = check.generate.fill value(-17.0) : tensor<383x4x2048xbf16>
+  check.expect.bitwise actual(%row0) expected(%expected) : tensor<1x4x2048xbf16>
+  check.expect.bitwise actual(%guard) expected(%expected_guard) : tensor<383x4x2048xbf16>
+  check.return
+}
+
+check.case public @hc_down_constant {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %input = check.generate.fill value(1.0) : tensor<384x8192xbf16>
+  %weight = check.generate.fill value(0.25) : tensor<256x8192xbf16>
+  %output = check.generate.fill value(-17.0) : tensor<384x256xbf16>
+  %active = check.literal value(1) : index
+  %capacity = check.literal value(384) : index
+  kernel.launch @hc_down[%active](%capacity, %epoch, %input, %weight, %output) : [index](index, tensor<3xi32>, tensor<384x8192xbf16>, tensor<256x8192xbf16>, tensor<384x256xbf16>)
+  %row0 = check.tensor.view %output offset(0) : tensor<384x256xbf16> -> tensor<1x256xbf16>
+  %guard = check.tensor.view %output offset(512) : tensor<384x256xbf16> -> tensor<383x256xbf16>
+  %expected = check.generate.fill value(512.0) : tensor<1x256xbf16>
+  %expected_guard = check.generate.fill value(-17.0) : tensor<383x256xbf16>
+  check.expect.bitwise actual(%row0) expected(%expected) : tensor<1x256xbf16>
+  check.expect.bitwise actual(%guard) expected(%expected_guard) : tensor<383x256xbf16>
+  check.return
+}
+
+check.case public @hc_down_inject_packed_constant {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %normalized = check.generate.fill value(1.0) : tensor<384x8192xbf16>
+  %down = check.generate.fill value(0.25) : tensor<256x8192xbf16>
+  %inject_weight = check.generate.fill value(0.25) : tensor<4x8192xbf16>
+  %lowrank = check.generate.fill value(-17.0) : tensor<384x256xbf16>
+  %injection = check.generate.fill value(-17.0) : tensor<384x4xf32>
+  %active = check.literal value(1) : index
+  kernel.launch @hc_down_inject_packed[%active](%epoch, %normalized, %down, %inject_weight, %lowrank, %injection) : [index](tensor<3xi32>, tensor<384x8192xbf16>, tensor<256x8192xbf16>, tensor<4x8192xbf16>, tensor<384x256xbf16>, tensor<384x4xf32>)
+  %lowrank0 = check.tensor.view %lowrank offset(0) : tensor<384x256xbf16> -> tensor<1x256xbf16>
+  %lowrank_guard = check.tensor.view %lowrank offset(512) : tensor<384x256xbf16> -> tensor<383x256xbf16>
+  %inject0 = check.tensor.view %injection offset(0) : tensor<384x4xf32> -> tensor<1x4xf32>
+  %inject_guard = check.tensor.view %injection offset(16) : tensor<384x4xf32> -> tensor<383x4xf32>
+  %expected_lowrank = check.generate.fill value(512.0) : tensor<1x256xbf16>
+  %expected_lowrank_guard = check.generate.fill value(-17.0) : tensor<383x256xbf16>
+  %expected_inject = check.generate.fill value(2.0) : tensor<1x4xf32>
+  %expected_inject_guard = check.generate.fill value(-17.0) : tensor<383x4xf32>
+  check.expect.bitwise actual(%lowrank0) expected(%expected_lowrank) : tensor<1x256xbf16>
+  check.expect.bitwise actual(%lowrank_guard) expected(%expected_lowrank_guard) : tensor<383x256xbf16>
+  check.expect.bitwise actual(%inject0) expected(%expected_inject) : tensor<1x4xf32>
+  check.expect.bitwise actual(%inject_guard) expected(%expected_inject_guard) : tensor<383x4xf32>
+  check.return
+}
+
+check.case public @hc_up_mix_constant {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %normalized = check.generate.fill value(1.0) : tensor<384x4x2048xbf16>
+  %lowrank = check.generate.fill value(0.25) : tensor<384x256xbf16>
+  %weight = check.generate.fill value(0.25) : tensor<8192x256xbf16>
+  %mixed = check.generate.fill value(-17.0) : tensor<384x2048xbf16>
+  %enabled = check.literal value(1) : i1
+  %rows = check.literal value(1) : index
+  %capacity = check.literal value(384) : index
+  kernel.launch @hc_up_mix[%enabled, %rows](%capacity, %epoch, %normalized, %lowrank, %weight, %mixed) : [i1, index](index, tensor<3xi32>, tensor<384x4x2048xbf16>, tensor<384x256xbf16>, tensor<8192x256xbf16>, tensor<384x2048xbf16>)
+  %row0 = check.tensor.view %mixed offset(0) : tensor<384x2048xbf16> -> tensor<1x2048xbf16>
+  %guard = check.tensor.view %mixed offset(4096) : tensor<384x2048xbf16> -> tensor<383x2048xbf16>
+  %expected = check.generate.fill value(1.0) : tensor<1x2048xbf16>
+  %expected_guard = check.generate.fill value(-17.0) : tensor<383x2048xbf16>
+  check.expect.bitwise actual(%row0) expected(%expected) : tensor<1x2048xbf16>
+  check.expect.bitwise actual(%guard) expected(%expected_guard) : tensor<383x2048xbf16>
+  check.return
+}
+
+check.case public @hc_matrix_up_constant {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %normalized = check.generate.fill value(1.0) : tensor<384x4x2048xbf16>
+  %lowrank = check.generate.fill value(0.25) : tensor<384x256xbf16>
+  %weight = check.generate.fill value(0.25) : tensor<8192x256xbf16>
+  %mixed = check.generate.fill value(-17.0) : tensor<384x2048xbf16>
+  %active = check.literal value(1) : index
+  kernel.launch @hc_matrix_up[%active](%epoch, %normalized, %lowrank, %weight, %mixed) : [index](tensor<3xi32>, tensor<384x4x2048xbf16>, tensor<384x256xbf16>, tensor<8192x256xbf16>, tensor<384x2048xbf16>)
+  %row0 = check.tensor.view %mixed offset(0) : tensor<384x2048xbf16> -> tensor<1x2048xbf16>
+  %guard = check.tensor.view %mixed offset(4096) : tensor<384x2048xbf16> -> tensor<383x2048xbf16>
+  %expected = check.generate.fill value(1.0) : tensor<1x2048xbf16>
+  %expected_guard = check.generate.fill value(-17.0) : tensor<383x2048xbf16>
+  check.expect.bitwise actual(%row0) expected(%expected) : tensor<1x2048xbf16>
+  check.expect.bitwise actual(%guard) expected(%expected_guard) : tensor<383x2048xbf16>
+  check.return
+}
+
+check.case public @hc_combine_constant {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %residual = check.generate.fill value(1.0) : tensor<384x4x2048xbf16>
+  %projected = check.generate.fill value(2.0) : tensor<384x2048xbf16>
+  %injection = check.generate.fill value(0.5) : tensor<384x4xf32>
+  %output = check.generate.fill value(-17.0) : tensor<384x4x2048xbf16>
+  %enabled = check.literal value(1) : i1
+  kernel.launch @hc_combine[%enabled](%epoch, %residual, %projected, %injection, %output) : [i1](tensor<3xi32>, tensor<384x4x2048xbf16>, tensor<384x2048xbf16>, tensor<384x4xf32>, tensor<384x4x2048xbf16>)
+  %row0 = check.tensor.view %output offset(0) : tensor<384x4x2048xbf16> -> tensor<1x4x2048xbf16>
+  %guard = check.tensor.view %output offset(16384) : tensor<384x4x2048xbf16> -> tensor<383x4x2048xbf16>
+  %expected = check.generate.fill value(2.0) : tensor<1x4x2048xbf16>
+  %expected_guard = check.generate.fill value(-17.0) : tensor<383x4x2048xbf16>
+  check.expect.bitwise actual(%row0) expected(%expected) : tensor<1x4x2048xbf16>
+  check.expect.bitwise actual(%guard) expected(%expected_guard) : tensor<383x4x2048xbf16>
+  check.return
+}
+
+check.case public @hc_combine_normalize_constant {
+  %epoch = check.generate.fill value(1) : tensor<3xi32>
+  %residual = check.generate.fill value(1.0) : tensor<384x4x2048xbf16>
+  %projected = check.generate.fill value(0.0) : tensor<384x2048xbf16>
+  %injection = check.generate.fill value(1.0) : tensor<384x4xf32>
+  %gamma = check.generate.fill value(0.5) : tensor<4x2048xf32>
+  %output = check.generate.fill value(-17.0) : tensor<384x4x2048xbf16>
+  %normalized = check.generate.fill value(-17.0) : tensor<384x4x2048xbf16>
+  %rows = check.literal value(1) : index
+  kernel.launch @hc_combine_normalize[%rows](%epoch, %residual, %projected, %injection, %gamma, %output, %normalized) : [index](tensor<3xi32>, tensor<384x4x2048xbf16>, tensor<384x2048xbf16>, tensor<384x4xf32>, tensor<4x2048xf32>, tensor<384x4x2048xbf16>, tensor<384x4x2048xbf16>)
+  %out0 = check.tensor.view %output offset(0) : tensor<384x4x2048xbf16> -> tensor<1x4x2048xbf16>
+  %out_guard = check.tensor.view %output offset(16384) : tensor<384x4x2048xbf16> -> tensor<383x4x2048xbf16>
+  %norm0 = check.tensor.view %normalized offset(0) : tensor<384x4x2048xbf16> -> tensor<1x4x2048xbf16>
+  %norm_guard = check.tensor.view %normalized offset(16384) : tensor<384x4x2048xbf16> -> tensor<383x4x2048xbf16>
+  %expected_out = check.generate.fill value(1.0) : tensor<1x4x2048xbf16>
+  %expected_norm = check.generate.fill value(0.5) : tensor<1x4x2048xbf16>
+  %expected_guard = check.generate.fill value(-17.0) : tensor<383x4x2048xbf16>
+  check.expect.bitwise actual(%out0) expected(%expected_out) : tensor<1x4x2048xbf16>
+  check.expect.bitwise actual(%out_guard) expected(%expected_guard) : tensor<383x4x2048xbf16>
+  check.expect.bitwise actual(%norm0) expected(%expected_norm) : tensor<1x4x2048xbf16>
+  check.expect.bitwise actual(%norm_guard) expected(%expected_guard) : tensor<383x4x2048xbf16>
+  check.return
+}

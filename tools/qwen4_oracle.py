@@ -252,7 +252,7 @@ class Segment:
 _IM_START = "<|im_start|>"
 _IM_END = "<|im_end|>"
 _TOOL_CALL_O, _TOOL_CALL_C = "<tool_call>", "</tool_call>"
-_THINK_O, _THINK_C = " thinking", "</think>"
+_THINK_O, _THINK_C = "<think>", "</think>"
 _VISION_START, _VISION_END = "<|vision_start|>", "<|vision_end|>"
 _IMAGE_PAD, _VIDEO_PAD = "<|image_pad|>", "<|video_pad|>"
 _AUDIO_START, _AUDIO_END, _AUDIO_PAD = "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>"
@@ -428,30 +428,41 @@ class Qwen4ChatOracle:
                 msgs.insert(0, {"role": "system", "content": ""})
                 tools_target = 0
 
-        def render_content(content, tag_fn):
+        def render_content(content, tag_fn, target=None):
+            if target is None:
+                target = segs
+
+            def add_sp(text):
+                if text:
+                    target.append(Segment(text, True, tag_fn))
+
+            def add_dt(text):
+                if text:
+                    target.append(Segment(text, False, tag_fn))
+
             if content is None:
                 return
             if isinstance(content, str):
-                dt(content, tag_fn)
+                add_dt(content)
                 return
             if isinstance(content, list):
                 for part in content:
                     if isinstance(part, str):
-                        dt(part, tag_fn)
+                        add_dt(part)
                         continue
                     ptype = part.get("type")
                     if ptype == "text":
-                        dt(part.get("text", ""), tag_fn)
+                        add_dt(part.get("text", ""))
                     elif ptype in ("image", "image_url"):
-                        sp(f"{_VISION_START}{_IMAGE_PAD}{_VISION_END}", tag_fn + "/image")
+                        add_sp(f"{_VISION_START}{_IMAGE_PAD}{_VISION_END}")
                     elif ptype in ("video", "video_url"):
-                        sp(f"{_VISION_START}{_VIDEO_PAD}{_VISION_END}", tag_fn + "/video")
+                        add_sp(f"{_VISION_START}{_VIDEO_PAD}{_VISION_END}")
                     elif ptype in ("audio", "audio_url"):
-                        sp(f"{_AUDIO_START}{_AUDIO_PAD}{_AUDIO_END}", tag_fn + "/audio")
+                        add_sp(f"{_AUDIO_START}{_AUDIO_PAD}{_AUDIO_END}")
                     else:
                         raise ValueError(f"unsupported content part {ptype!r}")
                 return
-            dt(self._as_text(content), tag_fn)
+            add_dt(self._as_text(content))
 
         def render_tools():
             sp(
@@ -481,16 +492,7 @@ class Qwen4ChatOracle:
 
         def render_assistant(m, thinking_off):
             body: list[Segment] = []
-
-            def bdt(text, tag=""):
-                if text:
-                    body.append(Segment(text, False, tag))
-
-            def bsp(text, tag=""):
-                if text:
-                    body.append(Segment(text, True, tag))
-
-            render_content(m.get("content"), "asst/content")
+            render_content(m.get("content"), "asst/content", body)
             # canonicalize outer data whitespace
             for s in body:
                 if not s.text:

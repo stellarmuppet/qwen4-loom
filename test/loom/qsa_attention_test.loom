@@ -1,0 +1,51 @@
+// QSA rotary coefficient and centered-RMS normalization plus partial NeoX
+// rotation checks (portable CPU reference).
+
+func.decl @qsa_rotary_coefficients(%position: index, %pair: index) -> (bf16, bf16)
+func.decl @qsa_normalize_rotate(%width: index, %position: index, %input: buffer, %input_origin: offset, %weight: buffer, %output: buffer, %output_origin: offset, %output_group_stride: index)
+
+kernel.def @qsa_test_rotary() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%output: buffer) {
+  %origin = index.constant 0 : offset
+  %view = buffer.view %output[%origin] : buffer -> view<2xbf16>
+  %position = index.constant 5 : index
+  %pair = index.constant 0 : index
+  %sine, %cosine = func.call @qsa_rotary_coefficients(%position, %pair) : (index, index) -> (bf16, bf16)
+  view.store %sine, %view[0] : bf16, view<2xbf16>
+  view.store %cosine, %view[1] : bf16, view<2xbf16>
+  kernel.return
+}
+
+kernel.def @qsa_test_normalize() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%input: buffer, %weight: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %width = index.constant 256 : index
+  %position = index.constant 0 : index
+  %stride = index.constant 16 : index
+  func.call @qsa_normalize_rotate(%width, %position, %input, %origin, %weight, %output, %origin, %stride) : (index, index, buffer, offset, buffer, buffer, offset, index)
+  kernel.return
+}
+
+check.case public @qsa_rotary_pair0_position5 {
+  %output = check.generate.fill value(0) : tensor<2xi16>
+  kernel.launch @qsa_test_rotary(%output) : (tensor<2xi16>)
+  %actual = check.tensor.view %output offset(0) : tensor<2xi16> -> tensor<2xbf16>
+  %expected_bits = check.generate.iota offset(-16523) step(32540) : tensor<2xi16>
+  %expected = check.tensor.view %expected_bits offset(0) : tensor<2xi16> -> tensor<2xbf16>
+  check.expect.bitwise actual(%actual) expected(%expected) : tensor<2xbf16>
+  check.return
+}
+
+check.case public @qsa_normalize_ones {
+  %input = check.generate.fill value(1.0) : tensor<256xbf16>
+  %weight = check.generate.fill value(1.0) : tensor<256xf32>
+  %output = check.generate.fill value(0.0) : tensor<256xbf16>
+  kernel.launch @qsa_test_normalize(%input, %weight, %output) : (tensor<256xbf16>, tensor<256xf32>, tensor<256xbf16>)
+  %expected = check.generate.fill value(1.0) : tensor<256xbf16>
+  check.expect.bitwise actual(%output) expected(%expected) : tensor<256xbf16>
+  check.return
+}

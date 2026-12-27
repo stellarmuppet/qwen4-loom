@@ -22,19 +22,105 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 LIBRARIES = {
+    "dense": [
+        "program/model/config.cxx",
+        "program/model/linear.cxx",
+    ],
+    "epoch_continuation": [
+        "program/model/config.cxx",
+        "motif/sequence/qwen3_8/continuation.cxx",
+        "motif/sequence/qwen3_8/feedback.cxx",
+        "motif/sequence/qwen3_8/packet.cxx",
+        "motif/sequence/cache.cxx",
+        "motif/sequence/qwen3_8/input.cxx",
+        "motif/sequence/qwen3_8/span.cxx",
+    ],
+    "experts": [
+        "program/model/config.cxx",
+        "program/model/expert_storage.cxx",
+        "program/model/experts.cxx",
+        "motif/linear/floating_expert.cxx",
+        "motif/tensor/expert_routes.cxx",
+    ],
+    "gdn": [
+        "program/model/config.cxx",
+        "program/service/qwen_sparse/gdn.cxx",
+        "program/service/qwen_sparse/work.cxx",
+        "motif/sequence/qwen3_8/packet.cxx",
+        "motif/sequence/qwen3_8/span.cxx",
+    ],
+    "hyperconnection": [
+        "program/model/config.cxx",
+        "program/service/qwen_sparse/hyperconnection.cxx",
+        "program/service/qwen_sparse/work.cxx",
+        "motif/sequence/qwen3_8/packet.cxx",
+        "motif/sequence/qwen3_8/span.cxx",
+    ],
     "model": [
         "program/model/config.cxx",
         "program/model/layout.cxx",
         "program/model/expert_storage.cxx",
         "program/model/ple.cxx",
     ],
+    "ple_kernels": [
+        "program/model/config.cxx",
+        "program/model/layout.cxx",
+        "program/model/expert_storage.cxx",
+        "program/model/ple.cxx",
+        "program/service/qwen_sparse/ple_hash.cxx",
+        "program/service/qwen_sparse/ple_consumer.cxx",
+        "program/service/qwen_sparse/embedding.cxx",
+        "program/service/qwen_sparse/pages.cxx",
+        "program/service/qwen_sparse/work.cxx",
+        "motif/sequence/qwen3_8/packet.cxx",
+        "motif/sequence/qwen3_8/span.cxx",
+        "motif/sequence/qwen3_8/input.cxx",
+        "motif/sequence/cache.cxx",
+        "motif/cache/cohort.cxx",
+        "motif/cache/file_rows.cxx",
+    ],
+    "ple_paging": [
+        "program/model/config.cxx",
+        "motif/cache/file_rows.cxx",
+        "motif/cache/cohort.cxx",
+    ],
+    "qsa_attention": [
+        "program/model/config.cxx",
+        "program/service/qwen_sparse/qsa_attention.cxx",
+        "program/service/qwen_sparse/qsa_rotary.cxx",
+    ],
+    "qsa_selection": [
+        "program/model/config.cxx",
+        "motif/attention/qsa/cohort.cxx",
+        "motif/attention/qsa/selection.cxx",
+        "motif/attention/qsa/split.cxx",
+        "program/service/qwen_sparse/qsa_selection.cxx",
+        "program/service/qwen_sparse/qsa_indexer.cxx",
+        "program/service/qwen_sparse/qsa_attention.cxx",
+        "program/service/qwen_sparse/qsa_rotary.cxx",
+        "program/service/qwen_sparse/pages.cxx",
+        "program/service/qwen_sparse/work.cxx",
+        "motif/sequence/qwen3_8/packet.cxx",
+        "motif/sequence/qwen3_8/span.cxx",
+        "motif/sequence/qwen3_8/input.cxx",
+        "motif/sequence/cache.cxx",
+    ],
 }
 
 TESTS = [
+    ("dense_kernels_test.loom", "dense"),
+    ("epoch_continuation_test.loom", "epoch_continuation"),
+    ("experts_fp8_test.loom", "experts"),
+    ("expert_cache_test.loom", "experts"),
+    ("gdn_qwen4_test.loom", "gdn"),
+    ("hyperconnection_test.loom", "hyperconnection"),
     ("model_storage_test.loom", "model"),
     ("ple_test.loom", "model"),
+    ("ple_kernels_test.loom", "ple_kernels"),
+    ("ple_paging_test.loom", "ple_paging"),
+    ("qsa_attention_test.loom", "qsa_attention"),
+    ("qsa_selection_qwen4_test.loom", "qsa_selection"),
 ]
-
 
 def run(command, cwd, timeout=600):
     return subprocess.run(command, cwd=cwd, text=True, capture_output=True,
@@ -59,11 +145,15 @@ def main():
         candidates = []
         if bin_dir:
             candidates.append(bin_dir / name)
+        else:
+            # Match the model-card toolchain used by loom-serve; the workspace
+            # .venv may carry a newer frontend with different kernel-argument
+            # checks than the runtime toolchain.
+            candidates.append(
+                pathlib.Path("/home/stella/workspace/venvs/hrx-serve/bin") / name)
         resolved = shutil.which(name)
         if resolved:
             candidates.append(pathlib.Path(resolved))
-        candidates.append(
-            pathlib.Path("/home/stella/workspace/venvs/hrx-serve/bin") / name)
         for candidate in candidates:
             if candidate.exists():
                 return str(candidate)

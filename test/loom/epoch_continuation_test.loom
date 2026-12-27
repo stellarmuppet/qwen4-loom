@@ -1,0 +1,211 @@
+// Continuation compaction checks for ordinary known and speculative spans.
+
+func.decl @qwen38_continue_spans(%mixed_inputs: index, %context: index, %capacity: index, %feedback_capacity: index, %epoch: buffer, %tokens: buffer, %results: buffer)
+
+kernel.def @continuation_known_probe() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%out: buffer) {
+  %zero_o = index.constant 0 : offset
+  %zero_32 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %c3 = scalar.constant 3 : i32
+  %c5 = scalar.constant 5 : i32
+  %epoch_bytes = index.constant 928 : offset
+  %epoch_storage = buffer.alloca<private> align(8) %epoch_bytes : buffer
+  %tokens_bytes = index.constant 64 : offset
+  %tokens_storage = buffer.alloca<private> align(8) %tokens_bytes : buffer
+  %results_bytes = index.constant 896 : offset
+  %results_storage = buffer.alloca<private> align(8) %results_bytes : buffer
+  buffer.fill %zero_32, %epoch_storage[%zero_o], %epoch_bytes : i32
+  buffer.fill %zero_32, %tokens_storage[%zero_o], %tokens_bytes : i32
+  buffer.fill %zero_32, %results_storage[%zero_o], %results_bytes : i32
+  %plan_origin = index.constant 304 : offset
+  %plan = buffer.view %epoch_storage[%plan_origin] : buffer -> view<3xi32>
+  view.store %c1, %plan[1] : i32, view<3xi32>
+  %plan_desc_origin = index.constant 316 : offset
+  %planned = buffer.view %epoch_storage[%plan_desc_origin] : buffer -> view<1x6xi32>
+  view.store %c2, %planned[0, 0] : i32, view<1x6xi32>
+  view.store %c5, %planned[0, 1] : i32, view<1x6xi32>
+  view.store %c3, %planned[0, 4] : i32, view<1x6xi32>
+  %plan_opt_origin = index.constant 540 : offset
+  %credits = buffer.view %epoch_storage[%plan_opt_origin] : buffer -> view<1x2xi32>
+  %ind_origin = index.constant 608 : offset
+  %indices = buffer.view %epoch_storage[%ind_origin] : buffer -> view<1xi32>
+  %prior_origin = index.constant 152 : offset
+  %prior_rows = buffer.view %results_storage[%prior_origin] : buffer -> view<4x18xi32>
+  %queued = buffer.view %tokens_storage[%zero_o] : buffer -> view<16xi32>
+  view.store %c1, %planned[0, 5] : i32, view<1x6xi32>
+  view.store %c1, %credits[0, 1] : i32, view<1x2xi32>
+  view.store %c2, %indices[0] : i32, view<1xi32>
+  view.store %c1, %prior_rows[2, 0] : i32, view<4x18xi32>
+  %c4242 = scalar.constant 4242 : i32
+  %c777 = scalar.constant 777 : i32
+  view.store %c4242, %queued[8] : i32, view<16xi32>
+  view.store %c777, %queued[9] : i32, view<16xi32>
+  %cap = index.constant 8 : index
+  %fbcap = index.constant 4 : index
+  %ctx = index.constant 32 : index
+  %mixed = index.constant 0 : index
+  func.call @qwen38_continue_spans(%mixed, %ctx, %cap, %fbcap, %epoch_storage, %tokens_storage, %results_storage) : (index, index, index, index, buffer, buffer, buffer)
+  %header = buffer.view %epoch_storage[%zero_o] : buffer -> view<3xi32>
+  %span_origin = index.constant 12 : offset
+  %spans = buffer.view %epoch_storage[%span_origin] : buffer -> view<1x6xi32>
+  %outv = buffer.view %out[%zero_o] : buffer -> view<16xi32>
+  %total = view.load %header[0] : view<3xi32> -> i32
+  %live = view.load %header[1] : view<3xi32> -> i32
+  %sp0 = view.load %spans[0, 0] : view<1x6xi32> -> i32
+  %sp1 = view.load %spans[0, 1] : view<1x6xi32> -> i32
+  %sp4 = view.load %spans[0, 4] : view<1x6xi32> -> i32
+  %sp5 = view.load %spans[0, 5] : view<1x6xi32> -> i32
+  view.store %total, %outv[0] : i32, view<16xi32>
+  view.store %live, %outv[1] : i32, view<16xi32>
+  view.store %sp0, %outv[2] : i32, view<16xi32>
+  view.store %sp1, %outv[3] : i32, view<16xi32>
+  view.store %sp4, %outv[4] : i32, view<16xi32>
+  view.store %sp5, %outv[5] : i32, view<16xi32>
+  %t0 = view.load %queued[0] : view<16xi32> -> i32
+  %t1 = view.load %queued[1] : view<16xi32> -> i32
+  view.store %t0, %outv[6] : i32, view<16xi32>
+  view.store %t1, %outv[7] : i32, view<16xi32>
+  %sel_origin = index.constant 204 : offset
+  %selections = buffer.view %epoch_storage[%sel_origin] : buffer -> view<2xi32>
+  %id_origin = index.constant 832 : offset
+  %identities = buffer.view %epoch_storage[%id_origin] : buffer -> view<2x2xi32>
+  %opt_origin = index.constant 236 : offset
+  %options = buffer.view %epoch_storage[%opt_origin] : buffer -> view<1x2xi32>
+  %tag_origin = index.constant 664 : offset
+  %live_tags = buffer.view %results_storage[%tag_origin] : buffer -> view<1xi32>
+  %s0 = view.load %selections[0] : view<2xi32> -> i32
+  %s1 = view.load %selections[1] : view<2xi32> -> i32
+  %e0 = view.load %identities[0, 0] : view<2x2xi32> -> i32
+  %e1 = view.load %identities[0, 1] : view<2x2xi32> -> i32
+  %e2 = view.load %identities[1, 1] : view<2x2xi32> -> i32
+  %tagv = view.load %live_tags[0] : view<1xi32> -> i32
+  %o0 = view.load %options[0, 0] : view<1x2xi32> -> i32
+  %o1 = view.load %options[0, 1] : view<1x2xi32> -> i32
+  view.store %s0, %outv[8] : i32, view<16xi32>
+  view.store %s1, %outv[9] : i32, view<16xi32>
+  view.store %e0, %outv[10] : i32, view<16xi32>
+  view.store %e1, %outv[11] : i32, view<16xi32>
+  view.store %e2, %outv[12] : i32, view<16xi32>
+  view.store %tagv, %outv[13] : i32, view<16xi32>
+  view.store %o0, %outv[14] : i32, view<16xi32>
+  view.store %o1, %outv[15] : i32, view<16xi32>
+  kernel.return
+}
+
+kernel.def @continuation_speculative_probe() {
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%unit, %unit, %unit) : index
+} launch(%out: buffer) {
+  %zero_o = index.constant 0 : offset
+  %zero_32 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %c3 = scalar.constant 3 : i32
+  %c5 = scalar.constant 5 : i32
+  %epoch_bytes = index.constant 928 : offset
+  %epoch_storage = buffer.alloca<private> align(8) %epoch_bytes : buffer
+  %tokens_bytes = index.constant 64 : offset
+  %tokens_storage = buffer.alloca<private> align(8) %tokens_bytes : buffer
+  %results_bytes = index.constant 896 : offset
+  %results_storage = buffer.alloca<private> align(8) %results_bytes : buffer
+  buffer.fill %zero_32, %epoch_storage[%zero_o], %epoch_bytes : i32
+  buffer.fill %zero_32, %tokens_storage[%zero_o], %tokens_bytes : i32
+  buffer.fill %zero_32, %results_storage[%zero_o], %results_bytes : i32
+  %plan_origin = index.constant 304 : offset
+  %plan = buffer.view %epoch_storage[%plan_origin] : buffer -> view<3xi32>
+  view.store %c1, %plan[1] : i32, view<3xi32>
+  %plan_desc_origin = index.constant 316 : offset
+  %planned = buffer.view %epoch_storage[%plan_desc_origin] : buffer -> view<1x6xi32>
+  view.store %c2, %planned[0, 0] : i32, view<1x6xi32>
+  view.store %c5, %planned[0, 1] : i32, view<1x6xi32>
+  view.store %c3, %planned[0, 4] : i32, view<1x6xi32>
+  %plan_opt_origin = index.constant 540 : offset
+  %credits = buffer.view %epoch_storage[%plan_opt_origin] : buffer -> view<1x2xi32>
+  %ind_origin = index.constant 608 : offset
+  %indices = buffer.view %epoch_storage[%ind_origin] : buffer -> view<1xi32>
+  %prior_origin = index.constant 152 : offset
+  %prior_rows = buffer.view %results_storage[%prior_origin] : buffer -> view<4x18xi32>
+  %queued = buffer.view %tokens_storage[%zero_o] : buffer -> view<16xi32>
+  %c9999 = scalar.constant 9999 : i32
+  %c1234 = scalar.constant 1234 : i32
+  view.store %c1, %planned[0, 5] : i32, view<1x6xi32>
+  view.store %c1, %credits[0, 0] : i32, view<1x2xi32>
+  view.store %c3, %credits[0, 1] : i32, view<1x2xi32>
+  view.store %c1, %indices[0] : i32, view<1xi32>
+  view.store %c1, %prior_rows[1, 0] : i32, view<4x18xi32>
+  view.store %c1, %prior_rows[1, 1] : i32, view<4x18xi32>
+  view.store %c9999, %prior_rows[1, 2] : i32, view<4x18xi32>
+  view.store %c1234, %queued[1] : i32, view<16xi32>
+  %cap = index.constant 8 : index
+  %fbcap = index.constant 4 : index
+  %ctx = index.constant 32 : index
+  %mixed = index.constant 0 : index
+  func.call @qwen38_continue_spans(%mixed, %ctx, %cap, %fbcap, %epoch_storage, %tokens_storage, %results_storage) : (index, index, index, index, buffer, buffer, buffer)
+  %header = buffer.view %epoch_storage[%zero_o] : buffer -> view<3xi32>
+  %span_origin = index.constant 12 : offset
+  %spans = buffer.view %epoch_storage[%span_origin] : buffer -> view<1x6xi32>
+  %outv = buffer.view %out[%zero_o] : buffer -> view<16xi32>
+  %total = view.load %header[0] : view<3xi32> -> i32
+  %live = view.load %header[1] : view<3xi32> -> i32
+  %sp0 = view.load %spans[0, 0] : view<1x6xi32> -> i32
+  %sp1 = view.load %spans[0, 1] : view<1x6xi32> -> i32
+  %sp4 = view.load %spans[0, 4] : view<1x6xi32> -> i32
+  %sp5 = view.load %spans[0, 5] : view<1x6xi32> -> i32
+  view.store %total, %outv[0] : i32, view<16xi32>
+  view.store %live, %outv[1] : i32, view<16xi32>
+  view.store %sp0, %outv[2] : i32, view<16xi32>
+  view.store %sp1, %outv[3] : i32, view<16xi32>
+  view.store %sp4, %outv[4] : i32, view<16xi32>
+  view.store %sp5, %outv[5] : i32, view<16xi32>
+  %t0 = view.load %queued[0] : view<16xi32> -> i32
+  %t1 = view.load %queued[1] : view<16xi32> -> i32
+  view.store %t0, %outv[6] : i32, view<16xi32>
+  view.store %t1, %outv[7] : i32, view<16xi32>
+  %sel_origin = index.constant 204 : offset
+  %selections = buffer.view %epoch_storage[%sel_origin] : buffer -> view<2xi32>
+  %id_origin = index.constant 832 : offset
+  %identities = buffer.view %epoch_storage[%id_origin] : buffer -> view<2x2xi32>
+  %opt_origin = index.constant 236 : offset
+  %options = buffer.view %epoch_storage[%opt_origin] : buffer -> view<1x2xi32>
+  %tag_origin = index.constant 664 : offset
+  %live_tags = buffer.view %results_storage[%tag_origin] : buffer -> view<1xi32>
+  %s0 = view.load %selections[0] : view<2xi32> -> i32
+  %s1 = view.load %selections[1] : view<2xi32> -> i32
+  %e0 = view.load %identities[0, 0] : view<2x2xi32> -> i32
+  %e1 = view.load %identities[0, 1] : view<2x2xi32> -> i32
+  %e2 = view.load %identities[1, 1] : view<2x2xi32> -> i32
+  %tagv = view.load %live_tags[0] : view<1xi32> -> i32
+  %o0 = view.load %options[0, 0] : view<1x2xi32> -> i32
+  %o1 = view.load %options[0, 1] : view<1x2xi32> -> i32
+  view.store %s0, %outv[8] : i32, view<16xi32>
+  view.store %s1, %outv[9] : i32, view<16xi32>
+  view.store %e0, %outv[10] : i32, view<16xi32>
+  view.store %e1, %outv[11] : i32, view<16xi32>
+  view.store %e2, %outv[12] : i32, view<16xi32>
+  view.store %tagv, %outv[13] : i32, view<16xi32>
+  view.store %o0, %outv[14] : i32, view<16xi32>
+  view.store %o1, %outv[15] : i32, view<16xi32>
+  kernel.return
+}
+
+check.case public @ordinary_known_span_compaction {
+  %out = check.generate.fill value(0) : tensor<16xi32>
+  kernel.launch @continuation_known_probe(%out) : (tensor<16xi32>)
+  %expected = check.file.read.npy path("fixtures/epoch_continuation_out.npy") : tensor<32xi32>
+  %expected_first = check.tensor.view %expected offset(0) : tensor<32xi32> -> tensor<16xi32>
+  check.expect.bitwise actual(%out) expected(%expected_first) : tensor<16xi32>
+  check.return
+}
+
+check.case public @speculative_span_compaction {
+  %out = check.generate.fill value(-1) : tensor<16xi32>
+  kernel.launch @continuation_speculative_probe(%out) : (tensor<16xi32>)
+  %expected = check.file.read.npy path("fixtures/epoch_continuation_out.npy") : tensor<32xi32>
+  %expected_second = check.tensor.view %expected offset(64) : tensor<32xi32> -> tensor<16xi32>
+  check.expect.bitwise actual(%out) expected(%expected_second) : tensor<16xi32>
+  check.return
+}

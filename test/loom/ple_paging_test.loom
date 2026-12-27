@@ -1,0 +1,190 @@
+// PLE file-row cache layout, address, and cohort directory checks.
+// Portable CPU/GPU check.case tests for motif/cache/{file_rows,cohort}.cxx.
+
+func.decl pure @file_rows_layout(%prefix_bytes: offset, %requests: index, %capacity: index, %row_bytes: offset) -> (offset, offset, offset, offset, offset)
+func.decl pure @file_rows_request_layout(%requests: index) -> (offset, offset)
+func.decl pure @file_row_address(%key: i32, %window_rows: i32, %row_bytes: i64) -> (i64)
+func.decl pure @file_row_slot(%entry: i32) -> (index)
+func.decl @file_row_reserve(%capacity: index, %ways: index, %tags_dim0: index, %tags: view<[%tags_dim0]xi64>, %generation: i64, %request: index, %key: i32, %window_rows: i32, %row_bytes: i64) -> (i32, i64, i64, i64)
+func.decl @file_row_publish(%capacity: index, %tags_dim0: index, %tags: view<[%tags_dim0]xi64>, %entry: i32)
+func.decl @cohort_cache_begin(%capacity: index, %directory_dim0: index, %directory: view<[%directory_dim0]xi64>, %previous: i64) -> (i64)
+
+kernel.def @test_cohort_begin() {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%prev_buf: buffer, %directory: buffer, %out: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %prev_view = buffer.view %prev_buf[%origin] : buffer -> view<1xi64>
+  %previous = view.load %prev_view[0] : view<1xi64> -> i64
+  %dir = buffer.view %directory[%origin] : buffer -> view<[%c4]xi64>
+  %generation = func.call @cohort_cache_begin(%c4, %c4, %dir, %previous) : (index, index, view<[%c4]xi64>, i64) -> (i64)
+  %out_view = buffer.view %out[%origin] : buffer -> view<1xi64>
+  view.store %generation, %out_view[0] : i64, view<1xi64>
+  kernel.return
+}
+
+kernel.def @test_file_row_reserve_publish() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%tags: buffer, %entries: buffer, %records: buffer) {
+  %origin = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %req0 = index.constant 0 : index
+  %req1 = index.constant 1 : index
+  %gen1 = scalar.constant 1 : i64
+  %key3 = scalar.constant 3 : i32
+  %key5 = scalar.constant 5 : i32
+  %window = scalar.constant 4 : i32
+  %rb = scalar.constant 256 : i64
+  %tags_view = buffer.view %tags[%origin] : buffer -> view<[%c4]xi64>
+  %e1, %f1, %d1, %l1 = func.call @file_row_reserve(%c4, %c2, %c4, %tags_view, %gen1, %req0, %key3, %window, %rb) : (index, index, index, view<[%c4]xi64>, i64, index, i32, i32, i64) -> (i32, i64, i64, i64)
+  func.call @file_row_publish(%c4, %c4, %tags_view, %e1) : (index, index, view<[%c4]xi64>, i32)
+  %e2, %f2, %d2, %l2 = func.call @file_row_reserve(%c4, %c2, %c4, %tags_view, %gen1, %req1, %key3, %window, %rb) : (index, index, index, view<[%c4]xi64>, i64, index, i32, i32, i64) -> (i32, i64, i64, i64)
+  %e3, %f3, %d3, %l3 = func.call @file_row_reserve(%c4, %c2, %c4, %tags_view, %gen1, %req0, %key5, %window, %rb) : (index, index, index, view<[%c4]xi64>, i64, index, i32, i32, i64) -> (i32, i64, i64, i64)
+  %entries_view = buffer.view %entries[%origin] : buffer -> view<3xi32>
+  view.store %e1, %entries_view[0] : i32, view<3xi32>
+  view.store %e2, %entries_view[1] : i32, view<3xi32>
+  view.store %e3, %entries_view[2] : i32, view<3xi32>
+  %records_view = buffer.view %records[%origin] : buffer -> view<9xi64>
+  view.store %f1, %records_view[0] : i64, view<9xi64>
+  view.store %d1, %records_view[1] : i64, view<9xi64>
+  view.store %l1, %records_view[2] : i64, view<9xi64>
+  view.store %f2, %records_view[3] : i64, view<9xi64>
+  view.store %d2, %records_view[4] : i64, view<9xi64>
+  view.store %l2, %records_view[5] : i64, view<9xi64>
+  view.store %f3, %records_view[6] : i64, view<9xi64>
+  view.store %d3, %records_view[7] : i64, view<9xi64>
+  view.store %l3, %records_view[8] : i64, view<9xi64>
+  kernel.return
+}
+
+check.case public @ple_file_rows_layouts {
+  %p = check.literal value(100) : offset
+  %r = check.literal value(2) : index
+  %c = check.literal value(4) : index
+  %rb = check.literal value(256) : offset
+  %total, %header, %directory, %payload, %mapping = func.call pure @file_rows_layout(%p, %r, %c, %rb) : (offset, index, index, offset) -> (offset, offset, offset, offset, offset)
+  %e_total = check.literal value(2560) : offset
+  check.expect.bitwise actual(%total) expected(%e_total) : offset
+  %e_header = check.literal value(256) : offset
+  check.expect.bitwise actual(%header) expected(%e_header) : offset
+  %e_directory = check.literal value(512) : offset
+  check.expect.bitwise actual(%directory) expected(%e_directory) : offset
+  %e_payload = check.literal value(768) : offset
+  check.expect.bitwise actual(%payload) expected(%e_payload) : offset
+  %e_mapping = check.literal value(2304) : offset
+  check.expect.bitwise actual(%mapping) expected(%e_mapping) : offset
+  %req = check.literal value(2) : index
+  %rtotal, %records = func.call pure @file_rows_request_layout(%req) : (index) -> (offset, offset)
+  %e_rtotal = check.literal value(192) : offset
+  check.expect.bitwise actual(%rtotal) expected(%e_rtotal) : offset
+  %e_records = check.literal value(64) : offset
+  check.expect.bitwise actual(%records) expected(%e_records) : offset
+  check.return
+}
+
+check.case public @ple_file_row_address_and_slot {
+  %k0 = check.literal value(5) : i32
+  %w0 = check.literal value(4) : i32
+  %b0 = check.literal value(256) : i64
+  %a0 = func.call pure @file_row_address(%k0, %w0, %b0) : (i32, i32, i64) -> (i64)
+  %e_a0 = check.literal value(281474976710912) : i64
+  check.expect.bitwise actual(%a0) expected(%e_a0) : i64
+  %k1 = check.literal value(3) : i32
+  %w1 = check.literal value(0) : i32
+  %a1 = func.call pure @file_row_address(%k1, %w1, %b0) : (i32, i32, i64) -> (i64)
+  %e_a1 = check.literal value(768) : i64
+  check.expect.bitwise actual(%a1) expected(%e_a1) : i64
+  %e0 = check.literal value(-2147483641) : i32
+  %slot0 = func.call pure @file_row_slot(%e0) : (i32) -> (index)
+  %e_slot0 = check.literal value(7) : index
+  check.expect.bitwise actual(%slot0) expected(%e_slot0) : index
+  %e1 = check.literal value(12) : i32
+  %slot1 = func.call pure @file_row_slot(%e1) : (i32) -> (index)
+  %e_slot1 = check.literal value(12) : index
+  check.expect.bitwise actual(%slot1) expected(%e_slot1) : index
+  check.return
+}
+
+check.case public @ple_cohort_begin_rollover {
+  %prev0 = check.generate.fill value(0) : tensor<1xi64>
+  %dir0 = check.generate.fill value(7) : tensor<4xi64>
+  %out0 = check.generate.fill value(-1) : tensor<1xi64>
+  kernel.launch @test_cohort_begin(%prev0, %dir0, %out0) : (tensor<1xi64>, tensor<4xi64>, tensor<1xi64>)
+  %exp_out0 = check.generate.fill value(1) : tensor<1xi64>
+  %exp_dir0 = check.generate.fill value(7) : tensor<4xi64>
+  check.expect.bitwise actual(%out0) expected(%exp_out0) : tensor<1xi64>
+  check.expect.bitwise actual(%dir0) expected(%exp_dir0) : tensor<4xi64>
+
+  %prev1 = check.generate.fill value(4294967295) : tensor<1xi64>
+  %dir1 = check.generate.fill value(7) : tensor<4xi64>
+  %out1 = check.generate.fill value(-1) : tensor<1xi64>
+  kernel.launch @test_cohort_begin(%prev1, %dir1, %out1) : (tensor<1xi64>, tensor<4xi64>, tensor<1xi64>)
+  %exp_out1 = check.generate.fill value(1) : tensor<1xi64>
+  %exp_dir1 = check.generate.fill value(0) : tensor<4xi64>
+  check.expect.bitwise actual(%out1) expected(%exp_out1) : tensor<1xi64>
+  check.expect.bitwise actual(%dir1) expected(%exp_dir1) : tensor<4xi64>
+  check.return
+}
+
+kernel.def @setup_file_row_expected() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%entries: buffer, %records: buffer, %tags: buffer) {
+  %origin = index.constant 0 : offset
+  %entries_view = buffer.view %entries[%origin] : buffer -> view<3xi32>
+  %e0 = scalar.constant -2147483646 : i32
+  %e1 = scalar.constant 2 : i32
+  %e2 = scalar.constant -2147483645 : i32
+  view.store %e0, %entries_view[0] : i32, view<3xi32>
+  view.store %e1, %entries_view[1] : i32, view<3xi32>
+  view.store %e2, %entries_view[2] : i32, view<3xi32>
+  %records_view = buffer.view %records[%origin] : buffer -> view<9xi64>
+  %f0 = scalar.constant 768 : i64
+  %d0 = scalar.constant 512 : i64
+  %l0 = scalar.constant 256 : i64
+  %f1 = scalar.constant 768 : i64
+  %d1 = scalar.constant 512 : i64
+  %l1 = scalar.constant 0 : i64
+  %f2 = scalar.constant 281474976710912 : i64
+  %d2 = scalar.constant 768 : i64
+  %l2 = scalar.constant 256 : i64
+  view.store %f0, %records_view[0] : i64, view<9xi64>
+  view.store %d0, %records_view[1] : i64, view<9xi64>
+  view.store %l0, %records_view[2] : i64, view<9xi64>
+  view.store %f1, %records_view[3] : i64, view<9xi64>
+  view.store %d1, %records_view[4] : i64, view<9xi64>
+  view.store %l1, %records_view[5] : i64, view<9xi64>
+  view.store %f2, %records_view[6] : i64, view<9xi64>
+  view.store %d2, %records_view[7] : i64, view<9xi64>
+  view.store %l2, %records_view[8] : i64, view<9xi64>
+  %tags_view = buffer.view %tags[%origin] : buffer -> view<4xi64>
+  %t0 = scalar.constant 0 : i64
+  %t2 = scalar.constant 4294967300 : i64
+  %t3 = scalar.constant 6442450950 : i64
+  view.store %t0, %tags_view[0] : i64, view<4xi64>
+  view.store %t0, %tags_view[1] : i64, view<4xi64>
+  view.store %t2, %tags_view[2] : i64, view<4xi64>
+  view.store %t3, %tags_view[3] : i64, view<4xi64>
+  kernel.return
+}
+
+check.case public @ple_file_row_reserve_publish {
+  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
+  %tags = check.generate.fill value(0) : tensor<4xi64>
+  %entries = check.generate.fill value(0) : tensor<3xi32>
+  %records = check.generate.fill value(0) : tensor<9xi64>
+  kernel.launch @test_file_row_reserve_publish(%tags, %entries, %records) : (tensor<4xi64>, tensor<3xi32>, tensor<9xi64>)
+  %exp_entries = check.generate.fill value(0) : tensor<3xi32>
+  %exp_records = check.generate.fill value(0) : tensor<9xi64>
+  %exp_tags = check.generate.fill value(0) : tensor<4xi64>
+  kernel.launch @setup_file_row_expected(%exp_entries, %exp_records, %exp_tags) : (tensor<3xi32>, tensor<9xi64>, tensor<4xi64>)
+  check.expect.bitwise actual(%entries) expected(%exp_entries) : tensor<3xi32>
+  check.expect.bitwise actual(%records) expected(%exp_records) : tensor<9xi64>
+  check.expect.bitwise actual(%tags) expected(%exp_tags) : tensor<4xi64>
+  check.return
+}

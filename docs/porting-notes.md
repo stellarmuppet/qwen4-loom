@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B (native FP8 + expert caching) porting notes
 
-Status: **foundation pinned (2026-12-27, `sw-3g9.1`)**. This file is the
-canonical numerical contract, kernel design, validation record, and remaining
-limits for the C++/loomcxx port. Evidence below cites:
+Status: **core port implemented and validated (2026-12-27, `sw-3g9.1`–`.5`)**.
+This file is the canonical numerical contract, kernel design, validation
+record, and remaining limits for the C++/loomcxx port. Evidence below cites:
 
 - the archived checkpoints under `/archive/checkpoints/huggingface/...` (SHA-256
   verified against the preview `model.json.lock`);
@@ -213,8 +213,12 @@ Weights per layer: `linear_attn.in_proj_qkv.weight` `[8192,2048]`,
   ```
 - Output gating `Qwen4MoeTextRMSNormGated`: per 128-wide value head,
   `normed = x_f32 * rsqrt(mean(x_f32^2)+eps)`; cast to BF16, multiply by
-  `norm.weight` (BF16, not centered); multiply by `SiLU(z_f32)` (F32), cast to
-  BF16. Preview uses the same gate (`widen/...norm.weight` no `+1`).
+  `norm.weight` (BF16, not centered); multiply by `sigmoid(z_f32)` (F32, per
+  `output_gate_type: "sigmoid"` in `bf16_config.json`, HF
+  `Qwen4MoeTextRMSNormGated(activation=config.output_gate_type or hidden_act)`,
+  and preview `gdn_gate`), cast to BF16. (Correction 2026-12-27: an earlier
+  draft of this note said `SiLU`; the checkpoint/HF/preview oracle pins
+  `sigmoid`.) Preview uses the same gate (`widen/...norm.weight` no `+1`).
 - `out_proj` `[2048,4096]` BF16 linear back to 2048, then injected into the
   four streams by the attention hyper-connection.
 - Row state per GDN layer: F32 recurrent state `32×128×128` (2 MiB/layer) +
@@ -390,7 +394,7 @@ the preview `config.loom` values):
   276 reserved slots). Control tokens (verified in `tokenizer.json`): EOS
   `<|endoftext|>` 248044, `<|im_start|>` 248045, `<|im_end|>` 248046,
   `<tool_call>` 248058, `</tool_call>` 248059, `<tool_response>` 248066,
-  `</tool_response>` 248067, ` thinking` 248068, `</think>` 248069,
+  `</tool_response>` 248067, `<think>` 248068, `</think>` 248069,
   `<|image_pad|>` 248056, `<|video_pad|>` 248057, `<|audio_pad|>` 248076.
 - The reference tokenizer (`tokenization_qwen4.py`, `encoding_qwen4.py`) is a
   segment-based encoder: protocol scaffold segments tokenize with
@@ -418,21 +422,21 @@ the preview `config.loom` values):
     framing `<|im_start|>{role}\n...<|im_end|>\n`; tool messages render
     `<|im_start|>tool\n{content}\n<|im_end|>\n`; tool-result runs are reordered
     by matching `tool_call_id` to the preceding assistant's `tool_calls`.
-  - Assistant history: `<|im_start|>assistant\n` + ` thinking` (control) +
+  - Assistant history: `<|im_start|>assistant\n` + `<think>` (control) +
     trimmed reasoning (data, empty allowed) + `</think>` (control) + trimmed
     content (data) + rendered tool calls
     (`<tool_call>\n<function={name}>\n<parameter={key}>\n{value}\n</parameter>\n</function>\n</tool_call>`
     with arguments as JSON dict/string/list normalized in order) +
     `<|im_end|>`.
-  - Generation prompt: `<|im_start|>assistant\n` + ` thinking`; with
+  - Generation prompt: `<|im_start|>assistant\n` + `<think>`; with
     `reasoning_effort=off` additionally `</think>` immediately (no newline).
   - `preserve_thinking` (default true): when false, reasoning is dropped from
     assistant turns before the last user turn; an assistant turn at/after the
     last user keeps trimmed reasoning. For `effort=off` and empty reasoning the
-    history think block is ` thinking</think>`.
+    history think block is `<think></think>`.
   - Templates/segments tokenized as described; fixtures in
     `test/fixtures/chat_cases.json` pin exact token IDs for representative
-    conversations (plain, thinking off/low/high/xhigh, preserve_thinking,
+    conversations (plain,<think> off/low/high/xhigh, preserve_thinking,
     tools, tool-call history, tool result ordering).
 - Preview Loom card identity: `model.id = "Qwen/Qwen4-35B-A3B"`,
   service `chat` (`kind: text`, `version: 2`, options `["sampling"]`).
@@ -588,14 +592,15 @@ Implemented and checked on CPU (`--device=task`):
   feature flags 0x3; creating device 'task'`); access-sanitized runs of the GPU
   kernel suites are deferred to `sw-3g9.5` under `tools/gpu-lock`.
 
-Still open for `sw-3g9.2`: `prepare.host_parameter` bank binding and
+Completed after that partial `.2` report (recorded in the integrated
+validation section below): `prepare.host_parameter` bank binding and
 `weights.loom` gather policy, per-layer MRU GPU expert cache route/fill/commit
-kernels + spill bank (adapted from qwen3-coder-next motifs), native E4M3FN
-block-scaled expert gate/up/down math (F32 scales, BF16 input, no activation
-quantization), PLE `source_scope`/`parameters.file`/`read_indirect` shard
-reads + row reserve/publish/lookup kernels and their GPU guard/tail tests.
-No `.loom` implementation programs were added; `weights.loom` will be added
-only for the parameter-policy loader per the guide.
+kernels + spill bank, native E4M3FN block-scaled expert gate/up/down math
+(F32 scales, BF16 input, no activation quantization), PLE
+`source_scope`/`parameters.file`/`read_indirect` shard reads + row
+reserve/publish/lookup kernels and their GPU guard/tail tests. No `.loom`
+implementation programs were added; `weights.loom` is retained only for the
+parameter-policy loader per the guide.
 
 ### 2026-12-27 — foundation (`sw-3g9.1`)
 
@@ -610,3 +615,131 @@ only for the parameter-policy loader per the guide.
   constants and checkpoint slices; see `tools/README.md`).
 - Card scaffold `model.json` and package layout added; offline fetch plan
   recorded above.
+
+### 2026-12-27 — integrated model card compile, load, unit, and sanitizer evidence
+
+All GPU 1 runs used `tools/gpu-lock run --owner qwen4-port --bead <id> --mode
+functional ...` on `amdgpu://1` only; no lock wait was observed and the 204 W
+cap was left unchanged. CPU runs used `--device=task`.
+
+- **Full card compile/registration** (`loom-serve --device=amdgpu://1
+  --pool_backing=elastic --memory_bytes=44gib --model=model.json
+  --preset=paged-chat`, bead `sw-3g9.3`): `registration=ready`, `error=None`;
+  compilation report `commands=7, kernels=63, reused_kernels=69, entries=132,
+  warnings=0, errors=0`. Target profile `amdgpu:gfx11-generic` (rdna3 core).
+- **Parameter preparation** (`sw-3g9.4`): `parameters.primary.phase=ready` in
+  7 s wall from process start (host page cache warm); `backing=elastic`,
+  `host_bytes=33,237,237,760`, `reserved_bytes=4,679,073,792`,
+  `committed_bytes=0`, `pending_bytes=0`. This exercises the card's parameter
+  recipes, BF16 panel transforms, native FP8 expert records, PLE file windows,
+  and tokenizer loading against `/archive` symlinks.
+- **Offline fetch plan** (`loom-fetch model.json --dry-run --no-lock
+  --offline --preset=paged-chat --origin=checkpoint=<bf16 arch> --origin=fp8=<fp8
+  arch>`): exit 0, all 23 FP8 shards + 11 BF16 PLE shards + tokenizer resolved.
+- **CPU unit checks** (`python3 test/run_loom_unit.py --device=task`,
+  `x86:avx2`, 12 files): 44 cases passed; `ple_paging_test` runs 3/4 cases
+  (the GPU atomic directory case is skipped), and `expert_cache_test` reports
+  0 cases because it is gated to `amdgpu:gfx11-generic` (the x86 target does
+  not provide kernel barrier/atomic/work-item-id contracts). Files: dense 6,
+  epoch continuation 2, experts FP8 3, expert-cache 0 (GPU-only), GDN 3,
+  hyperconnection 7, model storage 1, PLE hash/layout 4, PLE kernels 9, PLE
+  paging 3/4, QSA attention 2, QSA selection 4.
+- **GPU unit checks** (`--device=amdgpu://1 --out scratch/loom-test-gpu-final`,
+  bead `sw-3g9.5`): all 12 files, 47 cases passed (including PLE paging 4/4
+  and the two new expert-cache cases). Fixes required during this pass:
+  RMSNorm kernels avoid runtime `index.div` (`configure_rms_rows`, grouped
+  loops over `group`), continuation compaction uses 32-bit-provable private
+  bounds and a byte-offset buffer copy, and the PLE paging fixture expected
+  values now match the preview strict-oldest victim tie-break (slot 2 before
+  slot 3).
+- **GPU access sanitizer** (same runner with `--sanitizer=access`, `--out
+  scratch/loom-test-gpu-asan-final`, bead `sw-3g9.5`): all 12 files, 47 cases
+  passed. This caught an out-of-bounds private epoch allocation in
+  `ple_kernels_test.loom` (epoch tensors were `4xi32` while the span
+  header+record view is `9xi32`); the test now allocates `9xi32`.
+- **Accepted `x86:scalar` gap:** `--device=task --target=x86:scalar` passes
+  storage/layout/continuation/paging/PLE-hash tests but float kernels fail
+  in the installed Loom frontend with `LOWERING/034: legalize-math requires a
+  target math policy for x86.scalar.core` (e.g. `ple_consumer.cxx`,
+  `qsa_attention.cxx`, `linear.cxx`). `x86:avx2` is the supported CPU unit
+  target; `x86:scalar` remains a documented toolchain gap, not a model bug.
+
+### 2026-12-27 — chat template, forward oracle, expert-cache, and real-model validation
+
+All GPU 1 runs used `tools/gpu-lock run --owner qwen4-port --bead sw-3g9.N
+--mode functional|benchmark -- ...` on `amdgpu://1` only; the 204 W cap was
+left unchanged. CPU work used `--device=task` (`x86:avx2`).
+
+- **Qwen4 chat template and tokenizer contract** (`program/service/qwen4/
+  chat_qwen4.cxx`, `chat_v2.cxx`; `sw-3g9.4`/`.5`): corrected the oracle and
+  fixtures to use the literal Qwen4 control tokens (`[248068]` / `[248069]`),
+  fixed assistant reasoning/content ordering, and regenerated the 14-case
+  `test/fixtures/chat_cases.json` and 2-case `test/fixtures/forward_cases.json`.
+  The renderer covers system effort, tools, developer-to-system mapping, XML
+  tool calls, tool-result reordering by `tool_call_id`, `preserve_thinking`,
+  and segment-aware anti-injection tokenization. The ignored fixture server
+  (`scratch/chatfix/model.json`, not real weights) was queried through the
+  standard `/v1/chat/completions` endpoint and reported
+  `prompt token counts passed 14 / 14`; its streaming SSE path was separately
+  checked with a 2-token request (`finish_reason=length`, chunk deltas and
+  `stream_options.include_usage` usage emitted).
+- **Forward reference parity**: after fixture regeneration,
+  `PYTHONPATH=/home/stella/media-hub-ws/scratch/qwen4-ref/pylibs
+  /home/stella/media-hub-ws/.venv/bin/python tools/check_forward_oracle.py
+  --all` passed both cases: `what_is_2_plus_2` (`prompt=30 tokens`, generated
+  `[17, 478, 220, 17]`, argmax logit `24.0`, runtime `33.15s`) and `hi`
+  (`prompt=24 tokens`, generated `[18103, 0, 3437, 579]`, argmax logit
+  `24.25`, runtime `24.73s`). Both fixtures are regenerated from the same
+  oracle (`tools/README.md`).
+- **Expert-cache coverage** (`sw-3g9.2`): added
+  `test/loom/expert_cache_test.loom` (gated to `amdgpu:gfx11-generic`) with
+  `expert_cache_miss_hit_commit` and `expert_cache_spill_and_commit`.
+  It exercises MRU directory slot encoding, task publication, retained-slot
+  hit behavior (a complete hit refills nothing even after source banks are
+  poisoned), `retained=200` vs `keys=256` spill copies into transient banks,
+  and commit publication. Fixes required to make the production cache fill
+  legal on the installed frontend: scalar bounded word copies in
+  `qwen4_cache_fill_local` (instead of unproven dynamic vector footprints) and
+  a nested row/tile loop avoiding AMDGPU dynamic-divisor `index.div`; exposed
+  the `qwen4_cache_commit` kernel symbol and added
+  `motif/tensor/expert_routes.cxx` to the unit library. GPU result: 12 files,
+  47 cases passed (and access-sanitized 47/47); CPU result: 12 files, 44 cases
+  passed (`expert_cache_test` contributes 0 CPU cases by design).
+- **Full model card compile/registration** after the latest edits
+  (`loom-serve --device=amdgpu://1 --pool_backing=elastic
+  --memory_bytes=44gib --model=model.json --preset=paged-chat`):
+  `registration=ready`; compilation report `commands=7, kernels=63,
+  reused_kernels=69, entries=132, warnings=0, errors=0`; parameters
+  `phase=ready`, `backing=elastic`, `host_bytes=33,237,237,760`,
+  `reserved_bytes=4,679,073,792`, `committed_bytes=0`, `pending_bytes=0` at
+  ready. `loom-fetch model.json --dry-run --no-lock --offline
+  --preset=paged-chat --origin=checkpoint=<bf16 arch> --origin=fp8=<fp8 arch>`
+  exited 0 with all 23 FP8 shards, 11 BF16 PLE shards, and tokenizer resolved.
+- **Real GPU 1 server probes/benchmark** (`--mode=benchmark`, one server,
+  single card; logs in ignored `scratch/bench_final.out` and
+  `scratch/bench_*.json`):
+  - Request 1 (`What is 2+2?`, `enable_thinking=false`, `max_tokens=1`,
+    `temperature=0`): content `"4"`, prompt 30 tokens, completion 1,
+    `prompt_ms=90065.4881` (`0.333090961 tok/s`), `predicted_ms=0` (`0`),
+    `queue_ms=3600.93097`; wall `warmup_elapsed=94 s`.
+  - Request 2 (same prompt, `max_tokens=4`): content `"4."`,
+    `finish_reason=stop`, prompt 30 tokens, completion 3,
+    `prompt_ms=90013.6324` (`0.33328285 tok/s`), `predicted_ms=6665.35796`
+    (`0.300058903 tok/s`), `queue_ms=1.868496`; wall `decode_elapsed=97 s`.
+  - Request 3 (`Hi`, `reasoning_effort=low`, `max_tokens=1`): content `""`,
+    `reasoning_content="The"`, prompt 23 tokens, completion 1,
+    `prompt_ms=68663.8113` (`0.334965385 tok/s`), `predicted_ms=0`,
+    `queue_ms=1.927025`; wall `reasoning_elapsed=69 s`.
+  - `/v1/status` before requests reported `registration=ready`,
+    `reasoning=true`, levels `["none","low","high","xhigh"]`, default `high`,
+    `context_length=8192`; after requests `committed_bytes=4,679,073,792`
+    (reserved), `pending_bytes=0`, compilation unchanged. This is a
+    correctness-first baseline; optimization is `sw-3g9.7`.
+- **Not run end-to-end on the full GPU model:** `test/smoke_chat.py` (its tool
+  prompt and 16/8/48-token completions take many minutes each at the measured
+  `~0.33 tok/s` prompt and `~0.30 tok/s` decode) and `test/prefill_boundary.py`
+  (seven 384-token-class prompt crossings would each take many minutes). The
+  chat protocol, tools, multi-turn, and streaming paths are covered by the
+  fixture-server checks above; the full model path was probed with the three
+  requests above. Do not treat the fixture-server numbers as real-weight
+  model performance.
