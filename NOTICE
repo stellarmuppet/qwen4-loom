@@ -1,0 +1,32 @@
+# Attribution and provenance
+
+This repository is an independently owned Loom model package for
+Qwen4-35B-A3B using the publisher's native FP8 checkpoint, pinned at:
+
+- `Qwen/Qwen4-35B-A3B` @ `c93e56b88723044caa5fb44d752795e41f7a0cc8`
+  (BF16 checkpoint; package-required subset archived)
+- `Qwen/Qwen4-35B-A3B-FP8` @ `96ea0a8503cae69ab63ba4710bce595e50d2998e`
+  (native E4M3FN block-scaled FP8 checkpoint)
+- `RadixArk/Qwen4-35B-A3B-Dflash2` @ `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`
+  (optional DFlash2 draft checkpoint)
+
+The model weights are not part of this repository. They are distributed by
+the Qwen team and RadixArk under Apache-2.0:
+
+- https://huggingface.co/Qwen/Qwen4-35B-A3B
+- https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8
+- https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
+
+Reference semantics were studied from the Qwen4 Loom preview package in
+`ROCm/hrx-loom-library` branch `users/benvanik/qwen-sparse-preview` @
+`3ba5ed1db46998eb75c963b125515dfdd6132a08` (materialized package snapshot
+archived at `/archive/artifacts/qwen4-35b-a3b-loom-preview/3ba5ed1d...`,
+fetched originally with `hrx-system` @ `f04968a93c`, Qwen4 host-parameter PR
+#4180 / `hrx-library` @ `bb410fcb`), and from the sibling owned reference port
+`sources/qwen3-coder-next` (native FP8 + MRU expert cache machinery).
+
+The package targets the Loom text service ABI from `ROCm/hrx-system` at
+`ca2bea57ff`, plus the C++ frontend facade commit `ad1e21cf40` on
+`stellarmuppet/hrx-system` branch `main`. New files in this repository are
+published under Apache-2.0; adapted files from other packages keep their
+original headers.
