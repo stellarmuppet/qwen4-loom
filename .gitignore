@@ -5,6 +5,7 @@
 /asset/
 /scratch/
 /served/
+/.tmp/
 /*.safetensors
 /*.gguf
 /*.bin

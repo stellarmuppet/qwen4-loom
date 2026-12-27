@@ -1,0 +1,336 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ROCm/hrx-system/main/loom/py/loom/model/model-card.v1.schema.json",
+  "schema_version": 1,
+  "model": {
+    "id": "Qwen/Qwen4-35B-A3B",
+    "name": "Qwen4 35B A3B (native FP8 + expert caching)",
+    "description": "40-layer hybrid Gated DeltaNet + Qwen Sparse Attention sparse MoE decoder with 4-stream hyper-connections, n-gram PLE file-window table, native E4M3FN block-scaled routed experts on a host bank with MRU GPU caching, and Qwen4 reasoning/tools chat.",
+    "origin": {
+      "kind": "hf",
+      "repository": "Qwen/Qwen4-35B-A3B",
+      "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+    },
+    "license": "Apache-2.0"
+  },
+  "origins": {
+    "fp8": {
+      "kind": "hf",
+      "repository": "Qwen/Qwen4-35B-A3B-FP8",
+      "revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+    },
+    "checkpoint": {
+      "kind": "hf",
+      "repository": "Qwen/Qwen4-35B-A3B",
+      "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+    },
+    "draft": {
+      "kind": "hf",
+      "repository": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
+    }
+  },
+  "programs": {
+    "source": {
+      "directory": "program/model",
+      "inputs": [
+        {
+          "path": "program/model/identity.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            }
+          ]
+        }
+      ],
+      "libraries": [
+        {
+          "path": "program/model/config.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/layout.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            }
+          ]
+        },
+        {
+          "path": "program/model/expert_storage.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/model.h"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "services": {
+    "chat": {
+      "kind": "text",
+      "version": 2,
+      "options": [
+        "sampling"
+      ]
+    }
+  },
+  "variants": {
+    "fp8-paged": {
+      "services": {
+        "chat": {
+          "programs": [
+            "source"
+          ],
+          "parameters": {
+            "model": {
+              "files": [
+                {
+                  "path": "model-00011-of-00033.safetensors",
+                  "origin": "@fp8/model-00011-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00012-of-00033.safetensors",
+                  "origin": "@fp8/model-00012-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00013-of-00033.safetensors",
+                  "origin": "@fp8/model-00013-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00014-of-00033.safetensors",
+                  "origin": "@fp8/model-00014-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00015-of-00033.safetensors",
+                  "origin": "@fp8/model-00015-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00016-of-00033.safetensors",
+                  "origin": "@fp8/model-00016-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00017-of-00033.safetensors",
+                  "origin": "@fp8/model-00017-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00018-of-00033.safetensors",
+                  "origin": "@fp8/model-00018-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00019-of-00033.safetensors",
+                  "origin": "@fp8/model-00019-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00020-of-00033.safetensors",
+                  "origin": "@fp8/model-00020-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00021-of-00033.safetensors",
+                  "origin": "@fp8/model-00021-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00022-of-00033.safetensors",
+                  "origin": "@fp8/model-00022-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00023-of-00033.safetensors",
+                  "origin": "@fp8/model-00023-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00024-of-00033.safetensors",
+                  "origin": "@fp8/model-00024-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00025-of-00033.safetensors",
+                  "origin": "@fp8/model-00025-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00026-of-00033.safetensors",
+                  "origin": "@fp8/model-00026-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00027-of-00033.safetensors",
+                  "origin": "@fp8/model-00027-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00028-of-00033.safetensors",
+                  "origin": "@fp8/model-00028-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00029-of-00033.safetensors",
+                  "origin": "@fp8/model-00029-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00030-of-00033.safetensors",
+                  "origin": "@fp8/model-00030-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00031-of-00033.safetensors",
+                  "origin": "@fp8/model-00031-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00032-of-00033.safetensors",
+                  "origin": "@fp8/model-00032-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00033-of-00033.safetensors",
+                  "origin": "@fp8/model-00033-of-00033.safetensors"
+                }
+              ]
+            },
+            "ple": {
+              "files": [
+                {
+                  "path": "model-00001-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00001-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00002-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00002-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00003-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00003-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00004-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00004-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00005-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00005-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00006-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00006-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00007-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00007-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00008-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00008-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00009-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00009-of-00033.safetensors"
+                },
+                {
+                  "path": "model-00010-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00010-of-00033.safetensors"
+                },
+                {
+                  "path": "ple/model-00011-of-00033.safetensors",
+                  "origin": "@checkpoint/model-00011-of-00033.safetensors"
+                }
+              ]
+            },
+            "draft": {
+              "files": [
+                {
+                  "path": "draft.safetensors",
+                  "origin": "@draft/model.safetensors"
+                }
+              ]
+            }
+          },
+          "tokenizers": {
+            "text": {
+              "path": "tokenizer.json",
+              "origin": "@checkpoint/tokenizer-compat/tokenizer.json",
+              "format": "huggingface-json"
+            }
+          },
+          "config": {
+            "qwen4.experts.host_layers": 40,
+            "qwen4.experts.retained": 200
+          }
+        }
+      }
+    }
+  },
+  "presets": {
+    "paged-chat": {
+      "service": "chat",
+      "variant": "fp8-paged",
+      "programs": "source",
+      "options": {
+        "sampling": {
+          "temperature": 0,
+          "top_p": 1,
+          "top_k": 0
+        }
+      },
+      "execution": {
+        "rows": 8,
+        "context_capacity": 8192,
+        "prefill_capacity": 384,
+        "draft_depth": 0,
+        "continuation_epochs": 1,
+        "checkpoint_capacity": 0,
+        "max_tokens": 2048,
+        "session_cache_capacity": 0,
+        "prefix_cache_capacity": 0,
+        "max_sessions": 8,
+        "scheduling_quantum_ms": 0
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2?"
+          }
+        ],
+        "enable_thinking": false,
+        "temperature": 0,
+        "max_tokens": 64
+      }
+    },
+    "paged-chat-longctx": {
+      "service": "chat",
+      "variant": "fp8-paged",
+      "programs": "source",
+      "options": {
+        "sampling": {
+          "temperature": 0,
+          "top_p": 1,
+          "top_k": 0
+        }
+      },
+      "execution": {
+        "rows": 2,
+        "context_capacity": 200000,
+        "prefill_capacity": 8192,
+        "draft_depth": 0,
+        "continuation_epochs": 1,
+        "checkpoint_capacity": 0,
+        "max_tokens": 200000,
+        "session_cache_capacity": 0,
+        "prefix_cache_capacity": 0,
+        "max_sessions": 2,
+        "scheduling_quantum_ms": 0
+      },
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2?"
+          }
+        ],
+        "enable_thinking": false,
+        "temperature": 0,
+        "max_tokens": 64
+      }
+    }
+  }
+}

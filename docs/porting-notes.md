@@ -1,105 +1,574 @@
 # Qwen4-35B-A3B (native FP8 + expert caching) porting notes
 
-Status: **scaffold / port tee-up (2026-12-27)**. Implementation, numerical
-contract detail, and validation record are filled in by the porting agent as
-work lands (beads `sw-qwen4.*`, goal prompt
-`sources/media-hub/docs/goals/qwen4-port.md`).
+Status: **foundation pinned (2026-12-27, `sw-3g9.1`)**. This file is the
+canonical numerical contract, kernel design, validation record, and remaining
+limits for the C++/loomcxx port. Evidence below cites:
+
+- the archived checkpoints under `/archive/checkpoints/huggingface/...` (SHA-256
+  verified against the preview `model.json.lock`);
+- the pinned HF `config.json` / `generation_config.json` / tokenizer-compat
+  files from `Qwen/Qwen4-35B-A3B@c93e56b8...` (fetched to git-ignored
+  `scratch/qwen4-ref/` for analysis only);
+- upstream `transformers` `modeling_qwen4_moe.py` /
+  `configuration_qwen4_moe.py` / `masking_utils.py` (main, fetched for
+  analysis only);
+- the archived Qwen4 Loom preview package
+  `/archive/artifacts/qwen4-35b-a3b-loom-preview/3ba5ed1d.../` as semantic and
+  layout reference (not our implementation).
 
 ## Checkpoint identity and archive
 
-- Publisher checkpoint: **Qwen4-35B-A3B** (35B total / ~3B active sparse MoE),
-  Apache-2.0. Pinned revisions:
-  - `Qwen/Qwen4-35B-A3B` @ `c93e56b88723044caa5fb44d752795e41f7a0cc8`
-    — package-required BF16 subset (11 shards `model-00001`–`model-00011` +
-    `tokenizer-compat/tokenizer.json`; 12 files, 42,072,048,010 bytes).
-    Archived read-only at
-    `/archive/checkpoints/huggingface/Qwen/Qwen4-35B-A3B/c93e56b88723044caa5fb44d752795e41f7a0cc8/`.
-  - `Qwen/Qwen4-35B-A3B-FP8` @ `96ea0a8503cae69ab63ba4710bce595e50d2998e`
-    — native **E4M3FN block-scaled FP8** (128×128 blocks, F32 scales):
-    23 shards `model-00011`–`model-00033`; 40,965,330,208 bytes. Archived
-    read-only at
-    `/archive/checkpoints/huggingface/Qwen/Qwen4-35B-A3B-FP8/96ea0a8503cae69ab63ba4710bce595e50d2998e/`.
-  - `RadixArk/Qwen4-35B-A3B-Dflash2` @ `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`
-    — `model.safetensors` (DFlash2 draft, 790,326,352 bytes), archived
-    read-only at
-    `/archive/checkpoints/huggingface/RadixArk/Qwen4-35B-A3B-Dflash2/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8/`.
-- All three archives were sha256-verified against the Qwen4
-  `fp8-paged-dflash2` `model.json.lock` (36 files, 83,827,704,570 bytes) before
-  and after staging; checksum files are under `/archive/manifests/checksums/`
+- Publisher checkpoint: **Qwen/Qwen4-35B-A3B** (`Qwen4MoeForConditionalGeneration`,
+  `model_type: qwen4_moe`), Apache-2.0. 35B total / ~3B active, plus 20B n-gram
+  embedding table and 2B MTP.
+
+| origin | HF repo | revision | role | files | bytes |
+| --- | --- | --- | --- | ---: | ---: |
+| `@checkpoint` | `Qwen/Qwen4-35B-A3B` | `c93e56b88723044caa5fb44d752795e41f7a0cc8` | BF16 package subset: 11 shards (`model-00001`–`model-00011`) + `tokenizer-compat/tokenizer.json` | 12 | 42,072,048,010 |
+| `@fp8` | `Qwen/Qwen4-35B-A3B-FP8` | `96ea0a8503cae69ab63ba4710bce595e50d2998e` | native E4M3FN block-scaled FP8 routed experts + BF16 dense/shared/embed/head | 23 shards (`model-00011`–`model-00033`) | 40,965,330,208 |
+| `@draft` | `RadixArk/Qwen4-35B-A3B-Dflash2` | `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` | optional DFlash2 draft (`model.safetensors`, 81 BF16 tensors) | 1 | 790,326,352 |
+
+- Archive paths:
+  - `/archive/checkpoints/huggingface/Qwen/Qwen4-35B-A3B/c93e56b88723044caa5fb44d752795e41f7a0cc8/`
+  - `/archive/checkpoints/huggingface/Qwen/Qwen4-35B-A3B-FP8/96ea0a8503cae69ab63ba4710bce595e50d2998e/`
+  - `/archive/checkpoints/huggingface/RadixArk/Qwen4-35B-A3B-Dflash2/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8/`
+- Local fetched working copy (all weights + package documents): read-only
+  reference `/home/stella/workspace/models/qwen4-35b-a3b/fp8-paged-dflash2/`.
+  Note the local copy stores the BF16 PLE shard 11 as
+  `ple/model-00011-of-00033.safetensors` to avoid basename collision with the
+  FP8 shard 11; the archive keeps it at the top level.
+- Preview package (reference only, 114 files, 1,493,483 bytes):
+  `/archive/artifacts/qwen4-35b-a3b-loom-preview/3ba5ed1db46998eb75c963b125515dfdd6132a08/`.
+- SHA-256 checksums and manifest records are under `/archive/manifests/`
   (`Qwen__Qwen4-35B-A3B__c93e56b8.sha256`,
   `Qwen__Qwen4-35B-A3B-FP8__96ea0a85.sha256`,
-  `RadixArk__Qwen4-35B-A3B-Dflash2__162f0a55.sha256`) with manifest records in
-  `/archive/manifests/assets.jsonl`. Note: the BF16 archive is the
-  package-required subset (other BF16 shards are superseded by FP8 shards in
-  this preset).
-- **Reference Loom preview package** (source of semantic/architecture
-  reference, not our implementation): materialized package documents/programs
-  archived read-only at
-  `/archive/artifacts/qwen4-35b-a3b-loom-preview/3ba5ed1db46998eb75c963b125515dfdd6132a08/`
-  (114 files, 1,493,483 bytes; includes `model.json`,
-  `model-longcontext.json`, `model.json.lock`, `program/`, `motif/`,
-  `kernel/`, `model/`, `PROVENANCE.txt`). Originates from
-  `ROCm/hrx-loom-library` branch `users/benvanik/qwen-sparse-preview` @
-  `3ba5ed1db46998eb75c963b125515dfdd6132a08` (original fetch environment
-  `hrx-system` @ `f04968a93c`, `hrx-library` @ `bb410fcb`); local fetched copy
-  remains at `/home/stella/workspace/models/qwen4-35b-a3b/fp8-paged-dflash2/`.
-- The materialized preview package includes `program/text/qwen_sparse/*`
-  (prepare/decode/expert_cache/pages/ple_*/dflash*/qsa_*/gdn/hyperconnection),
-  `program/model/Qwen/Qwen4-35B-A3B/program/*`, `motif/`, and a `ple/`
-  hardlink to the BF16 PLE shard (`@checkpoint/model-00011-of-00033.safetensors`,
-  3,657,863,056 bytes).
+  `RadixArk__Qwen4-35B-A3B-Dflash2__162f0a55.sha256`).
 
-## Architecture (to confirm and pin in the full numerical contract)
+### Tensor inventory (verified from safetensors headers)
 
-From the preview package and `~/workspace/docs/porting/qwen3-coder-next-bringup.md`
-(port agent MUST verify each item against the checkpoint config/index and
-preview program, and write the pinned numerical contract here):
+Precision finding (do not guess / do not requantize):
 
-- Sparse MoE transformer: 40 layers + 1 MTP/draft layer, hidden 2048,
-  vocab 248,320, context up to 262,144 in program (preview presets: 8,192 and
-  200,000 long-context).
-- 30 Gated DeltaNet layers (recurrent conv/state) + 10 full-attention **QSA**
-  layers (16 query heads, 2 KV heads, head_dim 256, QK-norm, NeoX RoPE,
-  fused output gate) — verify exact layer schedule/geometry.
-- MoE: 256 routed experts, top-8, normalized, + 1 shared expert; expert
-  intermediate 512; routed expert gate/up/down in native block-scaled FP8;
-  shared expert + dense FP8 projections.
-- 4-stream hyper-connections (HC) around sublayers (pre/post mixing).
-- n-gram **PLE** table at layer 1: `per_layer_token_embd` hashed table
-  (~26+ GiB; 160,003,086 × 128 Q5_0 in the GGUF preview; verify FP8 preview
-  layout) accessed via file-window paging (`source_scope`/`read_indirect`
-  pattern), with cache/commit state per row; check exact hashing/n-gram
-  rules.
-- Native FP8: E4M3FN coefficients in 128×128 checkpoint block order, F32
-  per-block scales; coefficients must not be requantized/repacked per token.
-- Chat/tokenizer: Qwen4 template (no BOS, `<|im_start|>`/`<|im_end|>` roles,
-  reasoning effort lead/instructions low/high/xhigh, `<think>`/`</think>`
-  toggle, history think policy, tools/function-call format); verify against
-  preview card/tokenizer and upstream HF Qwen4 files.
-- DFlash2/MTP draft: separate follow-up (bead `sw-qwen4.6`); preview uses
-  `RadixArk/Qwen4-35B-A3B-Dflash2` and MTP layer/prediction head.
-- Vision projector: deferred/out of v0 scope.
+- **Only routed experts are FP8** in the `-FP8` checkpoint. Its
+  `quantization_config` (`fp8_config.json`) has `quant_method: fp8`,
+  `activation_scheme: dynamic`, `weight_block_size: [128, 128]`,
+  `weight_per_tensor: false`, `act_per_tensor: false`,
+  `modules_to_convert: ["ple.ple_embedding.ngram_embedding"]`, and
+  `modules_to_not_convert` lists every dense/shared/embed/head/GDN/attention/PLE
+  projection (no routed expert entries). Tensor dtypes confirm this:
+  - 30,720 routed-expert FP8 tensors (`model.language_model.layers.{0..39}.mlp.experts.{0..255}.{gate_proj,up_proj,down_proj}.weight`) at 30,720 F32
+    `weight_scale_inv` grids: codes `1,048,576` B + scales `64×4 = 256` B per
+    expert/projection → `1,048,832` B stride; `256` experts × 3 projections =
+    `805,502,976` B per layer; 40 layers = `32,220,119,040` B (30.007 GiB).
+  - `gate_proj`/`up_proj` shape `[512, 2048]`, scale `[4, 16]`;
+    `down_proj` shape `[2048, 512]`, scale `[16, 4]`. Codes are row-major as
+    stored in the safetensors file; scales are row-major block grid
+    `[out/128, in/128]` and are **multipliers** (`code * scale_inv`).
+  - Dense, shared expert, router, attention, GDN, hyper-connection, PLE dense
+    projections, `embed_tokens` `[248320, 2048]`, and `lm_head`
+    `[248320, 2048]` are **BF16**. There are no native dense FP8 matrices;
+    the preview program pins this explicitly
+    (`projection.loom`: "The released FP8 checkpoint keeps dense and shared
+    projections in BF16. Only the routed experts use FP8 and carry per-block
+    F32 scales"; `qwen4_projection_bytes` returns 2 bytes/element for native).
+  - `mtp.*` (1565 tensors, 0.849 GiB, layer 0 with 256 FP8 experts + full
+    attention/QSA indexer + hyper-connections) and `model.visual.*` (333
+    tensors, 0.832 GiB) are excluded from the core v0 text variant; they remain
+    in the archived shards and are not bound by the card.
+- **PLE table is the BF16 checkpoint subset** (`ple` parameter = BF16 shards
+  `model-00001`–`model-00010` + the 8 PLE tensors inside `model-00011`, 128
+  shards total). Each shard is
+  `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{0..127}.weight`
+  `[1,250,028, 128]` BF16 = 320,007,168 B; 128 shards =
+  `40,960,917,504` B (38.148 GiB), 160,003,584 padded rows total. The `-FP8`
+  checkpoint shard 11 also contains FP8 copies of shards 120–127
+  (1.192 GiB) which the preview card does not bind; the PLE path stays BF16.
+- BF16 checkpoint extras that are not bound: `model.visual.*` (7 tensors) and
+  `model.language_model.layers.0.mlp.experts.gate_up_proj` (1 GiB fused record
+  superseded by the per-expert FP8 tensors).
+- Dense bank byte totals in the `-FP8` shards (excluding visual, MTP, routed
+  experts, and unused FP8 PLE shards):
+  - global BF16 (`embed_tokens`, `lm_head`, `hyper_connection_mixer.*`):
+    `2,042,642,432` B (1.902 GiB);
+  - per-layer dense BF16 (attention/QSA+indexer, GDN, routers, shared expert,
+    hyper-connections): `3,566,004,480` B (3.321 GiB);
+  - PLE dense (`key_proj`, `value_proj`, `conv1d`, `norm_*`, extractor
+    metadata): `42,058,008` B (0.039 GiB).
+- The preview card's variant `fp8-paged-dflash2` binds parameters
+  `model` (all 23 FP8 shards), `ple` (11 BF16 shards), `draft` (1 shard) and
+  tokenizer `text` = `tokenizer.json` (`@checkpoint/tokenizer-compat/tokenizer.json`,
+  `format: huggingface-json`).
+
+## Architecture
+
+From `bf16_config.json` `text_config` and `modeling_qwen4_moe.py`:
+
+- 40 decoder layers, hidden size 2048, vocab 248,320, RMSNorm eps `1e-6`.
+- Layer schedule: 10 groups of `3 × linear_attention (Gated DeltaNet) + 1 ×
+  full_attention (Qwen Sparse Attention, QSA)`. `full_attention_interval: 4`;
+  `layer_types[3,7,11,...,39] = full_attention`; preview uses
+  `kind = layer % 4; indexed = kind == 3`.
+- **4-stream hyper-connections** (`hc_count=4`, lowrank 256) around both the
+  attention/GDN sublayer and the MoE sublayer, plus one final
+  `hyper_connection_mixer` (no block injection). Hidden state carried between
+  layers is `[4 streams][2048] = 8192`-wide.
+- **Gated DeltaNet** (30 layers): 16 key/query heads × 128, 32 value heads ×
+  128; `linear_conv_kernel_dim=4`; F32 recurrence state per value head
+  `[128 k][128 v]`.
+- **QSA** (10 layers): 16 query heads / 2 KV heads × 256; partial RoPE on 64 of
+  256 dims (`partial_rotary_factor=0.25`, Neox pairing, `rope_theta=10,000,000`);
+  fused per-head output gate (`q_proj` emits query+gate); QK-RMSNorm; QSA token
+  indexer: MQA 4 query heads / 1 shared key head × 128,
+  `indexer_compress_ratio=4`, `indexer_budget=2048` tokens (512 complete
+  4-token blocks), plus up to 3 tail tokens.
+- **MoE**: 256 routed experts top-8 + 1 shared expert; expert intermediate 512;
+  `mlp.gate.weight` `[256,2048]` BF16; `shared_expert_gate` `[1,2048]` BF16.
+- **PLE** (`ple_layer_ids: [2]`, one-indexed → 0-based **layer 1**; tensors live
+  at `model.language_model.layers.1.ple.*`): n-gram hashing with `ngram_size=3`,
+  `heads_per_ngram=8` (16 heads: 8 bigram + 8 trigram), `ple_embed_dim=2048`
+  (128 per head), `ngram_vocab_size_base=10,000,000`,
+  `make_ngram_vocab_size_divisible_by=512`, `split_ngram_parts=128`,
+  `ple_conv_kernel_size=4`, dilation `ngram_size=3`.
+- **MTP/draft**: 1 layer (`mtp.*`, `mtp.hybrid: true`, full-attention layer) +
+  DFlash2 sidecar; deferred follow-up (`sw-3g9.6`). Vision encoder
+  (`model.visual.*`, 27 blocks, hidden 1152) is deferred.
+- **Context**: native `max_position_embeddings=1,048,576`; preview presets pin
+  `8,192` (default) and `200,000` (long-context).
 
 ## Numerical contract
 
-(to be written by port: tokenizer/chat-template exactness; embedding/RMSNorm/
-RoPE/QK-norm/gating; GDN recurrences; QSA attention; hyper-connection mixing;
-MoE routing/top-8/shared; FP8 scale application order; PLE hash/paging;
-sampling/greedy/seed; argmax near-tie policy.)
+All activations are BF16 unless noted; all reductions/accumulations are F32
+unless noted. The HF modeling code and the preview Loom kernels agree on the
+rounding boundaries described below; where preview pins an explicit BF16
+rounding point it is called out.
+
+### Embedding and initial hyper-connection state
+
+- `h = embed_tokens[token]` (`[248320,2048]` BF16).
+- Initial hidden state is `repeat(h, 4)` over the feature dimension:
+  `[h, h, h, h]` (streams 0..3), 8192-wide. (`modeling_qwen4_moe.py`
+  `hidden_states = hidden_states.repeat(1, 1, self.config.hc_count)`).
+- The final hidden state passes through `hyper_connection_mixer` (a
+  `GatedResidual` with `use_combine=False`) before `lm_head`.
+
+### RMSNorm
+
+- `Qwen4MoeTextRMSNorm` (`modeling_qwen4_moe.py`): **centered** weights
+  `y = x_f32 * rsqrt(mean(x_f32^2) + eps) * (1 + weight_f32)`, then cast back to
+  input dtype (BF16). `eps=1e-6`. Load-initialized weights are zero (so `1+w`).
+- PLE norms and hyper-connection `hc_norm` use `group_size=2048` (four
+  independent 2048-wide RMS groups over an 8192-wide vector), still multiplied
+  by `(1 + weight)` per channel (`weight` is 8192-long).
+- `linear_attn.norm.weight` is `Qwen4MoeTextRMSNormGated`: **not centered**
+  (initialized to ones), see GDN below. Preview pins its parameter transform as
+  `widen/` (plain BF16→F32 extension) whereas centered norms use `gamma/`
+  (`x + 1`).
+- Final `hyper_connection_mixer.hc_norm` is centered over 4 groups of 2048.
+
+### Hyper-connections (`GatedResidual`)
+
+For an 8192-wide `hyper_input` (four streams `s0..s3` of 2048):
+
+1. `n = norm(hc_norm, hyper_input)` (grouped centered RMSNorm, BF16).
+2. `m = silu(n @ input_mix_weight_down.T / 4)` (down `[256,8192]` BF16 linear,
+   output BF16; divide by `hc_count=4`, SiLU).
+3. `m = sigmoid(m @ input_mix_weight_up.T)` (up `[8192,256]`, output BF16).
+4. `mixed = mean_over_streams( m.unflatten(4,2048) * n.unflatten(4,2048) )`
+   → 2048-wide BF16.
+5. `injection_weights = 2 * sigmoid(n @ block_inject_weight.T / 4)` → four
+   BF16 weights (`block_inject_weight` `[4,8192]`). Absent for the final mixer.
+- Sublayer application: `injection[r] = injection_weights[r] * sublayer_out`
+  (2048-wide BF16); new hidden state `hyper_input + injection.flatten(4 streams)`
+  = 8192-wide, stream-major (`[stream0(2048), stream1, stream2, stream3]`).
+- Layer 0 receives the repeated embedding as `hyper_input`; every sublayer
+  output (attention/GDN or MoE) is injected additively per stream.
+
+### Gated DeltaNet (`linear_attention` layers)
+
+Weights per layer: `linear_attn.in_proj_qkv.weight` `[8192,2048]`,
+`in_proj_z.weight` `[4096,2048]`, `in_proj_b.weight` `[32,2048]`,
+`in_proj_a.weight` `[32,2048]`, `conv1d.weight` `[8192,1,4]`,
+`A_log` `[32]`, `dt_bias` `[32]`, `norm.weight` `[128]`,
+`out_proj.weight` `[2048,4096]` (all BF16 in the native checkpoint).
+
+- `qkv = x @ in_proj_qkv.T` → 8192; split `Q[2048] | K[2048] | V[4096]`
+  (`16×128`, `16×128`, `32×128`).
+- `z = (x @ in_proj_z.T).reshape(seq,32,128)`;
+  `b = x @ in_proj_b.T`; `a = x @ in_proj_a.T` (32 each).
+- Causal depthwise convolution over the 8192 concatenated channels, kernel 4,
+  no bias, left padding 3, SiLU. Three previous input rows per channel are
+  retained in row state (`conv_state`), initialized to zero.
+- `beta = sigmoid(b)`; `g = -exp(A_log_f32) * softplus(a_f32 + dt_bias_f32)`
+  (F32 gates; preview precomputes `decay/` = `-exp(A_log)` and `widen/` of
+  conv/dt_bias/norm).
+- Q/K L2-normalized per 128-element head with `eps=1e-6` in F32:
+  `x / sqrt(sum(x^2) + eps)`; query additionally scaled by `1/sqrt(128)`.
+- Gated delta rule, F32 per value head (`v_head` maps to key head
+  `v_head // 2` via `repeat_interleave`), state `S[128 keys][128 values]`:
+  ```
+  S = S * exp(g_t)
+  kv_mem = sum_k S[k, :] * k_t[k]
+  delta = (v_t - kv_mem) * beta_t
+  S += outer(k_t, delta)
+  out_t = sum_k S[k, :] * q_t[k]
+  ```
+- Output gating `Qwen4MoeTextRMSNormGated`: per 128-wide value head,
+  `normed = x_f32 * rsqrt(mean(x_f32^2)+eps)`; cast to BF16, multiply by
+  `norm.weight` (BF16, not centered); multiply by `SiLU(z_f32)` (F32), cast to
+  BF16. Preview uses the same gate (`widen/...norm.weight` no `+1`).
+- `out_proj` `[2048,4096]` BF16 linear back to 2048, then injected into the
+  four streams by the attention hyper-connection.
+- Row state per GDN layer: F32 recurrent state `32×128×128` (2 MiB/layer) +
+  conv history `8192×3` BF16 rows; preview layout in
+  `program/text/qwen_sparse/layout.loom` + `motif/tensor/gated_delta.loom`.
+
+### QSA full attention (`full_attention` / `indexed_attention` layers 3,7,...,39)
+
+Weights: `self_attn.q_proj` `[8192,2048]`, `k_proj` `[512,2048]`,
+`v_proj` `[512,2048]`, `o_proj` `[2048,4096]`, `q_norm`/`k_norm` `[256]`,
+`indexer.index_qk_proj` `[640,2048]`, `indexer.q_layernorm` `[128]`,
+`indexer.k_layernorm` `[128]` (all BF16).
+
+- `q_proj` output viewed `(16, 512)` splits into query `[16,256]` and gate
+  `[16,256]` (chunk along last dim). `gate` is flattened `[4096]`.
+- Centered RMSNorm on Q and K per 256-wide head (`q_norm`, `k_norm`); V is raw.
+- RoPE: partial 64 of 256 dims. `inv_freq[i] = 1 / theta^(2i/64)`,
+  `theta=10,000,000`, `i=0..31`. Text-only uses one scalar position `t` for
+  all three M-RoPE axes (identical frequencies; `recomposition_frequencies`
+  leaves them unchanged). `cos/sin` are 64-wide (`cat(freq32, freq32)`) and
+  applied Neox-style: for `i<32`,
+  `rot[i] = x[i]*cos[i] - x[i+32]*sin[i]`,
+  `rot[i+32] = x[i+32]*cos[i+32] + x[i]*sin[i+32]`; dims 64..255 pass through.
+  Preview computes sine/cosine as BF16 at token positions
+  (`qsa_rotary_coefficients`), and `qsa_normalize_rotate` rounds the normalized
+  value to BF16, casts to F32 for rotation, then rounds to BF16.
+- KV heads: GQA 8 query heads per KV head (`16/2`), head_dim 256, scaling
+  `1/sqrt(256) = 1/16`. Attention scores/softmax in F32; causal over the
+  selected token set (see indexer). Output is multiplied by `sigmoid(gate)`
+  (per channel) before `o_proj` `[2048,4096]`.
+- **Indexer**: `qk = hidden @ index_qk_proj.T` → first 512 = 4 query heads ×
+  128, last 128 = 1 shared key head × 128.
+  - Indexer query: centered `q_layernorm` per 128-wide head, then partial RoPE
+    on first 64 dims with the same position frequencies.
+  - Indexer key states: raw key `[128]` concatenated with that token's
+    `cos[64]` and `sin[64]` → 256-wide state. Compression groups of 4
+    consecutive tokens (with retained tail across epochs): for each complete
+    group, mean the 4 raw key vectors in F32, cast to BF16, apply centered
+    `k_layernorm`, then partial RoPE using the group's first-token
+    `cos/sin`. Incomplete tail (<4 tokens) is retained, not scored.
+  - Selection (single sequence, no padding): for query at 0-based position `q`,
+    `complete = (q+1)//4` complete groups. Group score =
+    `sum_{h=0..3} relu(dot(q_h, k_group)) / sqrt(128)` in F32. If
+    `complete <= 512`, all complete groups are selected. Otherwise the top
+    `indexer_budget/4 = 512` complete groups by descending score are selected
+    (ties resolved by the priority order; logical index mapping; preview
+    `qsa_selection.loom` is the exact tie policy). Selected groups expand to
+    their 4 token positions; up to 3 tail tokens of the incomplete group
+    (`complete*4 .. q`) are always included. Every selected token is causal
+    (`<= q`), and attention softmax runs over exactly the selected set (HF
+    `build_selection_mask`/`build_attention_mask_from_topk`; preview
+    `qsa_attention.loom`/`qsa_score_tiled.loom`).
+  - For contexts `<= 2048` tokens (all pinned short fixtures) selection covers
+    every causal position, so QSA equals dense causal GQA.
+- KV cache: BF16 K/V per token: 2 heads × 256 × 2 (K,V) × 2 B = 2048 B/token/
+  layer; compressed indexer keys `[1,128]` BF16 per 4 tokens (64 B/token) plus
+  a 3-token tail; preview stores K/V in 4-token panels across 64-token pages
+  (`qsa_attention.loom`, `qsa_cohorts.loom`).
+
+### MoE / shared expert
+
+- Router: `logits = hidden_bf16 @ mlp.gate.weight.T` (BF16 output from BF16
+  linear, 256 logits), `probs = softmax(logits.float(), dim=-1)` (F32),
+  top-8 by probability, renormalize selected probs to sum 1
+  (`norm_topk_prob: true`), cast selected weights back to BF16
+  (`router_top_value.to(router_logits.dtype)`). Ties: stable order by
+  index/implementation; fixtures check real activations.
+- Shared expert: BF16 MLP `gate_proj/up_proj` `[512,2048]`, `down_proj`
+  `[2048,512]`, `silu(gate) * up`, multiplied by
+  `sigmoid(shared_expert_gate(x))` (`[1,2048]`).
+- Routed experts: FP8 block-scaled linear (`E4M3FN` codes + F32 scales,
+  128×128 blocks). HF `F.linear` on the dequantized weights uses BF16
+  arithmetic; the preview native kernel accumulates per output in F32 using
+  the E4M3 codes and block scales **without requantizing the BF16 input**:
+  `y[o] = sum_i x_bf16[i] * code[o,i] * scale[o//128, i//128]` with F32
+  accumulation and BF16 output rounding (preview `linear_floating_products4`,
+  `projection.loom`). Gate/up run together, `silu(gate)*up`, then `down`.
+  No per-token FP8 decode/repack; expert records are copied verbatim.
+- Combine: `output = sum_{r=0..7} weight_r * expert_r(x) + shared` (BF16 result,
+  HF adds routed sum then shared in BF16; preview `experts_combine` matches with
+  explicitBF16 rounding — pin differential in unit tests).
+
+### PLE (Per-Layer Embedding, layer 1)
+
+Weights at `model.language_model.layers.1.ple.*`: `key_proj.weight` `[8192,2048]`,
+`value_proj.weight` `[2048,2048]`, `norm_key/norm_query/norm_conv.weight` `[8192]`
+(all centered grouped RMSNorm, group 2048), `conv1d.weight` `[8192,1,4]`
+(dilation 3, no bias), `ple_embedding.layer_multipliers` I64 `[3]`,
+`ple_embedding.ngram_heads_offsets` I64 `[16]`,
+`ple_embedding.ngram_heads_vocab_sizes` I64 `[16]`, and the 128 BF16 table
+shards `[1,250,028,128]`.
+
+Exact pinned constants (recomputed from HF `modeling_qwen4_moe.py` and matching
+the preview `config.loom` values):
+
+- `layer_multipliers = [23703573157769, 20109073645365, 8052911324071]`
+  (SplitMix64 with `epoch=1234`, `ple_layer_index=0`, `GOLDEN_GAMMA`, modulus
+  `2^63-1 // 248320 // 2`, odd).
+- 16 prime head vocab sizes (first primes above 10,000,000, in order):
+  `10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169,
+  10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271,
+  10000303, 10000339`; cumulative offsets start `0, 10000019, 20000098,
+  30000201, ...`; total `160,003,086` rows, padded to multiple of 512 =
+  `160,003,584` rows = `128 shards × 1,250,028 rows`.
+- Per token `t` with history `[prev2, prev1]` (initialized to EOS `248044`,
+  per-row retained across epochs):
+  - `current = token[t]`, `previous = token[t-1] or retained`, `older =
+    token[t-2] or retained`; if `previous == EOS(248044)` then `older` is
+    forced to `248044` (EOS reset rule; preview `ple_hash.loom`,
+    `_shift_right_ignore_eos` in HF).
+  - `bigram = (current * mult[0]) XOR (previous * mult[1])`,
+    `trigram = bigram XOR (older * mult[2])` (int64 wrapping arithmetic).
+  - rows 0..7: `unsigned(bigram) % prime[i] + offset[i]` for `i=0..7`;
+    rows 8..15: same with `trigram`. Row ids are global table rows, mapped to
+    shard = row // 1,250,028, local = row % 1,250,028 (preview `ple_table.loom`
+    reads the 128 shards as file windows of 256 B rows =
+    `128×BF16`; row payload is 256 bytes).
+  - 16 rows × 128 BF16 = 2048-wide `embeddings` (head-major concatenation:
+    head 0 128 values, head 1 ...).
+- PLE injection into the 8192-wide hidden state before layer 1's
+  attention hyper-connection:
+  1. `key = norm_key(key_proj(embeddings))` → `(4 streams, 2048)` (8192,
+     grouped centered RMSNorm).
+  2. `value = value_proj(embeddings)` → 2048.
+  3. `query = norm_query(hidden_states)` → 8192 grouped centered RMSNorm.
+  4. per stream `s`: `gate_s = dot(key_s, query_s) / sqrt(2048)`;
+     `gate_s = sign(gate_s) * sqrt(max(|gate_s|, 1e-6))`.
+  5. `gated_value_s = sigmoid(gate_s) * value` (all four streams share
+     `value`), flatten to 8192.
+  6. `normed = norm_conv(gated_value)` (grouped centered RMSNorm).
+  7. Depthwise causal conv over 8192 channels, kernel 4, **dilation 3**, no
+     bias, left padding 9, SiLU, using a retained 9-row history state per row
+     (taps at `t-9, t-6, t-3, t`; preview `ple_consumer.loom` uses the
+     retained history and the same weights; HF `ngram_size` dilation).
+  8. `ple_out = gated_value + conv_out` (8192-wide, BF16), then
+     `hidden_states += ple_out` before the layer's `attn_hyper_connection`.
+- PLE table access is file-window paged: 128 files (BF16 shards), 256 B rows,
+  LRU cache of `qwen_sparse.ple.cache_rows` (default 131,072 rows × 256 B =
+  32 MiB payload + 8 B tag/entry metadata; preview `ple_cache_layout.loom`,
+  `ple_cache.loom`, `ple_cache_lookup.loom`), with `source_scope("ple")`,
+  `parameters.file`, `experimental.hal.file.read_indirect` shard reads,
+  coalesced per-token uniqueness and publish-after-fence (`file_row_reserve`/
+  `file_row_publish`). No per-token network or host-side table materialization;
+  table rows are never committed to the repo.
+
+### Output head and sampling
+
+- Final hidden state = `hyper_connection_mixer(hidden)` (mixed input only,
+  2048-wide). Logits = `hidden @ lm_head.T` where `lm_head` is BF16
+  `[248320, 2048]` (dense BF16 in the native checkpoint; Q6_K only exists in
+  the GGUF recipes, out of scope).
+- EOS ids (`generation_config.json`): `[248046, 248044]` (`<|im_end|>`,
+  `<|endoftext|>`); `bos_token_id=248044`; `pad_token_id=248044`.
+- Greedy = argmax over finite logits with the preview tie key
+  (`sampling_key`: larger logit, then smaller ID; signed zero equal).
+- Sampling (text service ABI 2 `sampling` option, preview
+  `motif/tensor/sampling.loom` + `random.loom`):
+  - temperature scaling, top-k cap, top-p nucleus over all permitted scores
+    (strict order key; highest-ranked always survives);
+  - categorical draw via exponential races with stateless Philox4x32-10
+    (10 rounds, counters `(id, position_lo, position_hi, domain)`, key
+    `(seed_lo, seed_hi)`) and half-bin F32 uniforms;
+  - `sampling.categorical_excluding` skips a forbidden token id; the request
+    seed + absolute position determines the draw deterministically by token id,
+    independent of dispatch/wave order.
+  - Pin fixed-seed fixtures against this algorithm (HF's PyTorch RNG differs;
+    the Loom text ABI is the implementation contract for seeded draws).
+
+### Tokenizer and chat template
+
+- Tokenizer asset: `tokenizer-compat/tokenizer.json` (BPE byte-level, vocab
+  248,044 base tokens + 33 added tokens up to 248,076; `vocab_size=248,320`,
+  276 reserved slots). Control tokens (verified in `tokenizer.json`): EOS
+  `<|endoftext|>` 248044, `<|im_start|>` 248045, `<|im_end|>` 248046,
+  `<tool_call>` 248058, `</tool_call>` 248059, `<tool_response>` 248066,
+  `</tool_response>` 248067, ` thinking` 248068, `</think>` 248069,
+  `<|image_pad|>` 248056, `<|video_pad|>` 248057, `<|audio_pad|>` 248076.
+- The reference tokenizer (`tokenization_qwen4.py`, `encoding_qwen4.py`) is a
+  segment-based encoder: protocol scaffold segments tokenize with
+  `allow_special=True` (control tokens recognized); message content, reasoning
+  text, tool schemas and tool-call markup tokenize with `allow_special=False`
+  (special-looking substrings remain ordinary text — anti-injection). Byte-level
+  BPE uses the pretokenizer regex
+  `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+  and the tokenizer.json merges (no BOS token).
+- Chat template semantics (pinned against `encoding_qwen4.py` and
+  `tokenizer-compat/chat_template.jinja`):
+  - Prompt always starts with a system turn
+    `<|im_start|>system\nReasoning effort is set to {effort}.` where `effort`
+    ∈ `off|low|high|xhigh` (default `high`; `enable_thinking=false` ↔
+    `reasoning_effort=off`; conflicting values are rejected).
+  - Tools (optional) append after the first system content:
+    `\n\n# Tools\n\nYou may call one or more functions to assist with the user
+    query.\n\nYou are provided with function signatures within <tools></tools>
+    XML tags:\n<tools>\n` + one JSON schema per line (data segment) +
+    `</tools>\n\nIf you choose to call a function, use exactly this format:\n`
+    + `<tool_call>\n` (control) +
+    `<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n`
+    (data) + `</tool_call>` (control); then `<|im_end|>\n`.
+  - Roles: `developer` is rendered as `system`; `user`/`tool`/`assistant`
+    framing `<|im_start|>{role}\n...<|im_end|>\n`; tool messages render
+    `<|im_start|>tool\n{content}\n<|im_end|>\n`; tool-result runs are reordered
+    by matching `tool_call_id` to the preceding assistant's `tool_calls`.
+  - Assistant history: `<|im_start|>assistant\n` + ` thinking` (control) +
+    trimmed reasoning (data, empty allowed) + `</think>` (control) + trimmed
+    content (data) + rendered tool calls
+    (`<tool_call>\n<function={name}>\n<parameter={key}>\n{value}\n</parameter>\n</function>\n</tool_call>`
+    with arguments as JSON dict/string/list normalized in order) +
+    `<|im_end|>`.
+  - Generation prompt: `<|im_start|>assistant\n` + ` thinking`; with
+    `reasoning_effort=off` additionally `</think>` immediately (no newline).
+  - `preserve_thinking` (default true): when false, reasoning is dropped from
+    assistant turns before the last user turn; an assistant turn at/after the
+    last user keeps trimmed reasoning. For `effort=off` and empty reasoning the
+    history think block is ` thinking</think>`.
+  - Templates/segments tokenized as described; fixtures in
+    `test/fixtures/chat_cases.json` pin exact token IDs for representative
+    conversations (plain, thinking off/low/high/xhigh, preserve_thinking,
+    tools, tool-call history, tool result ordering).
+- Preview Loom card identity: `model.id = "Qwen/Qwen4-35B-A3B"`,
+  service `chat` (`kind: text`, `version: 2`, options `["sampling"]`).
 
 ## Package architecture
 
-Planned layout: direct C++/loomcxx Loom package (model.json + program/model +
-program/service text ABI, motifs, tests, validation harness). Reuse the
-sibling C++ reference port `sources/qwen3-coder-next` for native FP8 +
-host-bank + MRU GPU expert cache and text service structure; add Qwen4
-geometry, QSA/GDN, 4-stream hyper-connections, PLE file-window paging, and
-Qwen4 chat/tool/reasoning semantics. No Loom fork changes expected; document
-any needed upstream API gap rather than forking.
+Planned direct C++/loomcxx Loom package (mirroring `sources/qwen3-coder-next`,
+no `.loom` programs as source of record; `weights.loom` remains Loom IR for the
+weight-policy loader as in qwen3-coder-next). See `sw-3g9.2`–`.5`.
+
+- `model.json`: card with origins `@checkpoint` (BF16 PLE subset + tokenizer),
+  `@fp8` (model shards), optional `@draft` (deferred), services `chat`
+  (`text` v2 + `sampling`), variants `fp8-paged` (and long-context preset),
+  presets `paged-chat` (rows 8, ctx 8192, prefill 384, max_tokens 2048,
+  max_sessions 8) and `paged-chat-longctx` (rows 2, ctx 200000, prefill 8192,
+  max_tokens 200000, max_sessions 2). Default variant config:
+  `qwen4.experts.host_layers = 40`, `qwen4.experts.retained = 200` (same as
+  preview; validate pool fit on 48 GiB GPU 1 + 128 GiB host, adjust with
+  measurements if needed).
+- Parameters: `model` = 23 FP8 shards; `ple` = 11 BF16 shards (`@checkpoint`
+  shards 1–10 + `ple/model-00011` path alias); tokenizer =
+  `tokenizer-compat/tokenizer.json` (`huggingface-json`). Weights are never
+  committed; serving uses git-ignored `parameter/` links/copies + `tokenizer.json`.
+  Offline fetch plan: `loom-fetch model.json --origin=checkpoint=... --origin=fp8=...
+  --preset=paged-chat --offline --output <ignored dir>` or pre-populated
+  `parameter/` links from `/archive` (verify no writes to `/archive`).
+- Model program modules (C++ files planned under `program/model`, `motif`,
+  `program/service`, mirroring qwen3-coder-next):
+  - `model.h` / `model_math.h`: config defs/providers split across TUs, shared
+    geometry (`40` layers, `2048/8192`, `248320` vocab, `30 GDN/10 QSA`, `4`
+    streams, `256/8/512` MoE, `16` PLE heads), template families.
+  - `config.cxx`, `layout.cxx`, `expert_storage.cxx`: card-overridable config
+    (`qwen4.experts.host_layers`, `qwen4.experts.retained`,
+    `qwen_sparse.ple.cache_rows`, `flash_next.*`, `qwen38.packet_capacity`).
+  - `linear.cxx`: BF16 dense projections (embedding, attention/GDN/PLE/shared
+    dense, router, head), centered/plain RMSNorm, SwiGLU, GDN conv/norm facets.
+  - `experts.cxx`: native E4M3FN 128×128 block-scaled routed expert
+    gate/up/down + combine (F32 accumulation, BF16 rounding), shared expert,
+    top-8 router; host bank + per-layer MRU cache + spill + commit-on-fill
+    (adapted from qwen3-coder-next `motif/tensor/{expert_cache,expert_routes}.cxx`,
+    `program/model/{experts,expert_storage}.cxx`, `program/service/qwen_sparse/
+    expert_cache.cxx`).
+  - `attention.cxx` / `qsa.cxx`: BF16 paged KV QSA attention with split-K
+    decode/merge, QK-norm, partial Neox RoPE, output gate, indexer compression
+    and block selection (`indexer_budget=2048`, ratio 4, tail).
+  - `hyperconnection.cxx`: grouped RMSNorm, low-rank down/up, SiLU/sigmoid
+    mixer, block injection and stream combine.
+  - `ple.cxx`: n-gram hash, file-window table access (`source_scope("ple")`,
+    `read_indirect`, 128 shards × 256 B rows), MRU row cache + commit, PLE
+    projection/gating/grouped norms/dilated conv and 9-row history state.
+  - `head.cxx`: final mixer, lm_head BF16 vocabulary projection, output row
+    selection, greedy/seeded sampling (`motif/tensor/{sampling,random}.cxx`).
+  - `prepare.cxx`: cold stages/parameter policy (`prepare.parameter` for dense
+    `model`, `prepare.host_parameter` for routed experts; PLE scope files for
+    the table), widen/gamma/decay transforms (`widen/` = BF16→F32, `gamma/` =
+    `x+1`, `decay/` = `-exp(A_log)`), panels for BF16 dense matrices.
+  - `program/service/qwen4/*`: text ABI 2 (`text_prepare_v2`,
+    `text_resize_v2`, `text_encode_epoch_v2`, etc. matching the fork's
+    qwen3-coder-next plumbing) with Qwen4 chat/reasoning/tools control
+    (`chat_qwen4.cxx` direct C++ with byte-for-byte oracle tests), sessions,
+    epoch/publication, cancellation, sampling, PLE/hyperconnection/QSA state
+    layout (row tables, page maps, QSA KV pool, GDN state, PLE history/cache).
+  - `program/model/weights.loom`: parameter policy loader (kept as Loom IR per
+    guide; native recipe only — no GGUF or DFlash paths in the core port).
+- `test/`: `loom/*.loom` check.case kernel tests, `run_loom_unit.py`,
+  `smoke_chat.py`, `prefill_boundary.py`, fixtures under `test/fixtures/`,
+  oracle harness under `tools/`.
+
+### Memory / capacity plan (to be validated on hardware in `.5`)
+
+- Host expert bank (`%cold` via `prepare.host_parameter`): 40 layers × 3
+  projections × 256 experts × 1,048,832 B = `32,220,119,040` B (`30.007 GiB`)
+  in device-visible host RAM (GTT 90 GiB limit already configured; both
+  `amdgpu.gttsize=92160` and `ttm.pages_limit=23592960` required as in qwen).
+- Device dense bank (`%parameters`): BF16 dense ~`5.65 GB` (~5.26 GiB) plus
+  prepared F32 widen/gamma copies and BF16 panels (exact reserved bytes recorded
+  at `sw-3g9.2`); embedding `[248320,2048]` BF16 = 0.947 GiB, `lm_head` =
+  0.947 GiB.
+- Per-layer MRU GPU expert cache (`retained=200`): 40 × 200 × 3 × 1,048,832 =
+  `25,171,968,000` B (23.44 GiB) in the device residual arena; spill slots for
+  routes beyond retained are transient (allocated only when needed).
+- PLE table: read-only 38.15 GiB over 128 file windows (not resident); row
+  cache default 131,072 × 256 B = 32 MiB + 8 B/row tags (preview sets
+  `qwen_sparse.ple.cache_rows = 131072`, configurable power of two in
+  `[8, 2^30)`).
+- Context/state pool: QSA KV 2048 B/token/layer × 10 layers + indexer
+  compressed keys (64 B/token/layer × 10 + tails) → ~21 KiB/token across QSA
+  layers; GDN recurrence 2 MiB/layer × 30 = 60 MiB/row + conv history; PLE
+  history 9 rows × 8192 × 2 B = 144 KiB/row; row tables/mappings. Estimated
+  ~9 GB for 2×200k rows and ~0.7 GB for 8×8k rows; validate with exact layouts.
+- GPU 1 limit: 48,301,604,864 B total VRAM (44.98 GiB visible), serving pool
+  planned `--pool_backing=elastic --memory_bytes=44gib`; 204 W cap maintained.
+
+## Open questions / deferred items
+
+- Retain `retained=200` at `44 GiB` pool with the exact prepared dense bytes:
+  need the real pool committed/peak from the test server (`sw-3g9.5`); lower
+  `retained` or split host layers if the 44 GiB pool cannot hold cache + KV +
+  workspace. (Preview served the same variant at 48 GiB in its environment;
+  verify on this host.)
+- Exact tie policy of QSA `topk` vs preview `qsa.select` histogram for
+  identical block scores at long context (`>2048` tokens): pin a long-context
+  selection fixture and compare preview program output/`qsa.select`.
+- `select_compression_indices` with `include_tail`: tail tokens are appended
+  after the top-block expansion; confirm preview/host order equivalence for
+  logits (attention is order-invariant over the selected set; only the mask
+  matters).
+- Seeded sampling fixture: HF `generate` RNG is not the Loom contract; the
+  fixture pins the preview/Loom Philox exponential-race algorithm, and the
+  contract documents that seeded draws are device-stable by `(seed, position,
+  token id)`.
+- `mtp`/DFlash2 (`sw-3g9.6`), optimization (`sw-3g9.7`), media-hub integration
+  (`sw-3g9.8`), and vision projector are out of core scope and not bonded by
+  the v0 card.
+- Loom fork API gaps: none identified for the core port yet; preview uses
+  `prepare.host_parameter`, `source_scope`, `experimental.hal.file.read_indirect`
+  which exist in the fork baseline. Record exact errors and ask the lead rather
+  than changing `hrx-system` if any gap appears.
 
 ## Validation record
 
-(to be filled by the porting agent with commands, commits, device/pool,
-compile/unit/sanitizer/smoke/boundary/bench numbers and caveats; GPU 1
-`amdgpu://1` single-card under `tools/gpu-lock`, 204 W cap; CPU `--device=task
---pool_backing=fixed`.)
+(to be filled by the porting agent at `sw-3g9.5` with commands, commits,
+device/pool, compile/unit/sanitizer/smoke/boundary/bench numbers and caveats;
+GPU 1 `amdgpu://1` single-card under `tools/gpu-lock`, 204 W cap; CPU
+`--device=task --pool_backing=fixed`.)
+
+### 2026-12-27 — foundation (`sw-3g9.1`)
+
+- Contract pinned from `bf16_config.json`, FP8/BF16 safetensors headers,
+  `modeling_qwen4_moe.py`/`masking_utils.py`, `encoding_qwen4.py`, and the
+  archived preview package (files cited above).
+- Tokenizer/chat-template fixtures generated and checked into
+  `test/fixtures/chat_cases.json` by `tools/build_fixtures.py` (reference
+  encoder semantics; no weights or tokenizer committed).
+- Component reference fixtures in `test/fixtures/component_cases.json`
+  generated by `tools/qwen4_oracle.py` (numpy reference math over pinned
+  constants and checkpoint slices; see `tools/README.md`).
+- Card scaffold `model.json` and package layout added; offline fetch plan
+  recorded above.

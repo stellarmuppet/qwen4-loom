@@ -25,6 +25,14 @@ fetched originally with `hrx-system` @ `f04968a93c`, Qwen4 host-parameter PR
 #4180 / `hrx-library` @ `bb410fcb`), and from the sibling owned reference port
 `sources/qwen3-coder-next` (native FP8 + MRU expert cache machinery).
 
+Reference semantics and fixtures were also checked against the published
+`Qwen/Qwen4-35B-A3B` companion sources (Apache-2.0): `config.json`,
+`tokenizer-compat/` (`tokenizer.json`, `chat_template.jinja`),
+`encoding_qwen4.py`, `tokenization_qwen4.py`, and the Hugging Face
+Transformers `Qwen4Moe` modeling/masking implementation. `tools/qwen4_oracle.py`
+adapts the segment-based chat encoding semantics from `encoding_qwen4.py`
+(Apache-2.0) as a development-only reference oracle.
+
 The package targets the Loom text service ABI from `ROCm/hrx-system` at
 `ca2bea57ff`, plus the C++ frontend facade commit `ad1e21cf40` on
 `stellarmuppet/hrx-system` branch `main`. New files in this repository are

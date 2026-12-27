@@ -5,9 +5,25 @@ text model package for **Qwen4-35B-A3B** using the publisher's native E4M3FN
 block-scaled **FP8** checkpoint and host-paged **expert caching**, the primary
 LLM for media-hub's companion/agent brain.
 
-Implementation is in progress by the porting agent; this first commit is
-license, provenance, and README scaffolding only. Goal prompt:
+Implementation is in progress by the porting agent (epic `sw-3g9`); the first
+foundation bead (`sw-3g9.1`) pinned the numerical contract, reference oracle,
+fixtures, and package skeleton. Goal prompt:
 `sources/media-hub/docs/goals/qwen4-port.md`.
+
+Current status:
+
+- `docs/porting-notes.md` — verified checkpoint identity, full numerical
+  contract, package/memory plan, open questions.
+- `tools/qwen4_oracle.py` + `tools/build_fixtures.py` — dev-time reference
+  oracle and fixture generator (not loaded by Loom).
+- `test/fixtures/{chat_cases,component_cases}.json` — pinned fragment/ID and
+  component numeric fixtures (no weights/tokenizers committed).
+- `model.json` — card scaffold (origins, `chat` text ABI 2 + sampling, variant
+  `fp8-paged`, presets `paged-chat` / `paged-chat-longctx`); program lists grow
+  as `sw-3g9.2`–`.5` land.
+- `program/model/{model.h,config.cxx,layout.cxx,expert_storage.cxx,identity.cxx}`
+  — initial geometry/config/providers that import and link cleanly with
+  `loom-import-cxx`/`loom-link` (checked 2026-12-27).
 
 ## Model
 
@@ -49,8 +65,10 @@ program/model/                 Qwen4 model/forward/prepare/expert storage C++ pr
 program/service/               Loom text service ABI 2 programs (qwen4 chat policy)
 motif/                         shared target-neutral helpers
 docs/porting-notes.md          checkpoint identity, numerical contract, validation record
+docs/cxx-authoring-notes.md    toolchain baseline and C++ authoring rules
 test/                          kernel unit checks, oracle/fixtures, smoke/boundary/bench
-script/                        benchmark/validation harness scripts (to be added by port)
+test/fixtures/                 pinned reference fixtures (small arrays/IDs only)
+tools/                         dev-only oracle harness + fixture generator
 ```
 
 ## Weights and build

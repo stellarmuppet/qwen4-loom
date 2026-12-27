@@ -1,0 +1,100 @@
+// Copyright 2026 stellarmuppet
+// SPDX-License-Identifier: Apache-2.0
+//
+// Qwen4 configuration defaults and geometry providers. Config definitions live
+// here; other translation units read them through the headers so card
+// overrides are never constant-folded (see docs/cxx-authoring-notes.md).
+
+#include "model.h"
+
+// --- Exact configuration defaults ----------------------------------------
+
+[[loom::config("qwen4.experts.host_layers"),
+  loom::where(loom::predicate::range(0, 40))]]
+const Index qwen4_host_layers{40};
+
+[[loom::config("qwen4.experts.retained"),
+  loom::where(loom::predicate::range(0, 256))]]
+const Index qwen4_retained{200};
+
+[[loom::config("qwen_sparse.ple.cache_rows"),
+  loom::where(loom::predicate::range(8, 1073741824) &&
+              loom::predicate::power_of_two())]]
+const Index qwen4_ple_cache_rows{131072};
+
+[[loom::config("flash_next.token_count"),
+  loom::where(loom::predicate::range(1, 32768))]]
+const Index flash_next_token_count{384};
+
+[[loom::config("flash_next.span_capacity"),
+  loom::where(loom::predicate::range(1, 2147483647))]]
+const Index flash_next_span_capacity{8};
+
+[[loom::config("flash_next.context_capacity"),
+  loom::where(loom::predicate::range(64, 262144) &&
+              loom::predicate::multiple_of(64))]]
+const Index flash_next_context_capacity{8192};
+
+[[loom::config("flash_next.pool_capacity"),
+  loom::where(loom::predicate::range(64, 2147483584) &&
+              loom::predicate::multiple_of(64))]]
+const Index flash_next_pool_capacity{8192};
+
+[[loom::config("flash_next.verification_width"),
+  loom::where(loom::predicate::range(0, 16))]]
+const Index flash_next_verification_width{0};
+
+[[loom::config("flash_next.dot_packet"),
+  loom::where(loom::predicate::range(0, 1))]]
+const Index flash_next_dot_packet{0};
+
+[[loom::config("runner.qwen38.mixed_inputs"),
+  loom::where(loom::predicate::range(0, 1))]]
+const Index runner_qwen38_mixed_inputs{0};
+
+[[loom::config("qwen38.packet_capacity"),
+  loom::where(loom::predicate::range(2, 2147483646) &&
+              loom::predicate::multiple_of(2))]]
+const Index qwen38_packet_capacity{384};
+
+[[loom::config("qwen4.rows"),
+  loom::where(loom::predicate::range(1, 1024))]]
+const Index qwen4_rows{8};
+
+// --- Geometry providers --------------------------------------------------
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_dimensions)
+QwenDimensions qwen_dimensions_provider() {
+  return {Index{Qwen4Hidden}, Index{Qwen4QueryHeads}};
+}
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_stack)
+QwenStack qwen_stack_provider() {
+  // Ten groups, each holding three Gated DeltaNet layers and one QSA layer;
+  // 32 Gated DeltaNet value heads.
+  return {Index{10}, Index{32}};
+}
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_key_head)
+Index qwen_key_head_provider(Index value_head) {
+  return value_head / Index{2};
+}
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_experts)
+QwenExperts qwen_expert_shape_provider() {
+  // 256 routed experts, top-8, intermediate width 512.
+  return {Index{QwenExpertsCount}, Index{QwenRoutesPerToken},
+          Index{QwenExpertChannels}};
+}
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_ple_row)
+QwenPleRow qwen_ple_row_provider() {
+  // Native BF16 table: 128 BF16 values per row (256 bytes), 1,250,028 rows per
+  // shard window (128 shards).
+  return {Offset{Qwen4PleRowBytes}, static_cast<int>(Qwen4PleShardRows)};
+}
