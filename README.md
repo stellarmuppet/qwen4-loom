@@ -21,9 +21,12 @@ Current status:
 - `model.json` — card scaffold (origins, `chat` text ABI 2 + sampling, variant
   `fp8-paged`, presets `paged-chat` / `paged-chat-longctx`); program lists grow
   as `sw-3g9.2`–`.5` land.
-- `program/model/{model.h,config.cxx,layout.cxx,expert_storage.cxx,identity.cxx}`
-  — initial geometry/config/providers that import and link cleanly with
-  `loom-import-cxx`/`loom-link` (checked 2026-12-27).
+- `program/model/{model.h,config.cxx,layout.cxx,expert_storage.cxx,ple.cxx,identity.cxx}`
+  — geometry/config/providers plus native FP8 expert storage extent, Qwen4 PLE
+  n-gram hash kernel, and PLE file-window cache/request layout helpers.
+  `python3 test/run_loom_unit.py --device=task` passes 5 cases on `x86:avx2`
+  and `x86:scalar` (2026-12-27); full expert cache/kernels and PLE paging are
+  in progress under `sw-3g9.2`.
 
 ## Model
 

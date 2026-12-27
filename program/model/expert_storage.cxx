@@ -67,3 +67,68 @@ qwen_expert_layout(Index layer) {
   return {layers, extent.stride, extent.directories, bank,
           extent.directories + payload};
 }
+
+[[loom::pure, loom::inline]] Offset qwen_overflow_bytes(Index tokens,
+                                                        Index retained) {
+  auto routes = tokens * Index{QwenRoutesPerToken};
+  auto extra = expert_cache_overflow(Index{QwenExpertsCount}, retained, routes);
+  return loom::index::scale(extra, qwen_expert_extent());
+}
+
+// --- Expert template providers -------------------------------------------
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_expert_bounds)
+QwenExpertBounds qwen_expert_bounds_provider() {
+  auto host = qwen4_host_layers;
+  auto retained = qwen4_retained;
+  auto active = host != Index{0};
+  auto quota = active ? retained : Index{0};
+  return {quota, Index{QwenExpertsCount}};
+}
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_expert_records)
+QwenExpertRecords qwen_expert_records_provider(Index tokens,
+                                               Index verification) {
+  (void)tokens;
+  (void)verification;
+  // Native E4M3FN matrix schedule: grouped records of up to 64 routes
+  // (preview qwen4_expert_schedule: matrix=true -> rows 64, threads 256).
+  return {true, Index{64}};
+}
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_expert_strides)
+QwenExpertStrides qwen_expert_strides_provider(Index gate_bytes,
+                                               Index down_bytes) {
+  (void)gate_bytes;
+  (void)down_bytes;
+  auto stride = qwen_expert_extent();
+  return {stride, stride};
+}
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_expert_placement)
+QwenExpertPlacement qwen_expert_placement_provider() {
+  auto stack = loom::template_apply<qwen_stack>();
+  Index layers = stack.groups * Index{4};
+  auto host_layers = qwen4_host_layers;
+  auto retained = qwen4_retained;
+  auto host = layers - host_layers;
+  auto cached = retained != Index{0};
+  auto first = cached ? host : layers;
+  return {host, first, retained};
+}
+
+[[loom::pure]]
+LOOM_TEMPLATE_DEF(qwen_expert_storage)
+QwenExpertStorage qwen_expert_storage_provider(Index tokens) {
+  (void)tokens;
+  auto stack = loom::template_apply<qwen_stack>();
+  Index layers = stack.groups * Index{4};
+  auto host = qwen4_host_layers;
+  auto retained = qwen4_retained;
+  auto cache = qwen_cache_extent(host, retained);
+  return {layers - host, cache.total_bytes, cache.directory_bytes};
+}

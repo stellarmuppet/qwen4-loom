@@ -1,0 +1,67 @@
+// PLE n-gram hash, cache/request layout, and guard checks.
+// Fixtures are generated from tools/qwen4_oracle.py (see tools/README.md).
+
+kernel.decl @qwen4_ple_hash(%count: index) launch(%tokens: buffer, %history: buffer, %rows: buffer, %count: index)
+
+func.decl pure @qwen_sparse.ple.cache_layout(%tokens: index) -> (offset, offset, offset, offset, offset)
+func.decl pure @qwen_sparse.ple.request_layout(%tokens: index) -> (offset, offset)
+
+check.case public @ple_hash_sequence_and_history {
+  %tokens = check.file.read.npy path("fixtures/ple_tokens.npy") : tensor<4xi32>
+  %expected = check.file.read.npy path("fixtures/ple_rows.npy") : tensor<4x16xi32>
+  %history = check.generate.fill value(248044) : tensor<2xi32>
+  %rows_backing = check.generate.fill value(-17) : tensor<4x16xi32>
+  %rows = check.tensor.view %rows_backing offset(0) : tensor<4x16xi32> -> tensor<4x16xi32>
+  %count = check.literal value(4) : index
+  kernel.launch @qwen4_ple_hash[%count](%tokens, %history, %rows, %count) : [index](tensor<4xi32>, tensor<2xi32>, tensor<4x16xi32>, index)
+  check.expect.bitwise actual(%rows) expected(%expected) : tensor<4x16xi32>
+  // Retained history becomes the last two tokens [8680, 8681].
+  %expected_history = check.generate.iota offset(8680) step(1) : tensor<2xi32>
+  check.expect.bitwise actual(%history) expected(%expected_history) : tensor<2xi32>
+  check.return
+}
+
+check.case public @ple_hash_eos_reset {
+  %tokens = check.file.read.npy path("fixtures/ple_eos_tokens.npy") : tensor<5xi32>
+  %expected = check.file.read.npy path("fixtures/ple_eos_rows.npy") : tensor<5x16xi32>
+  %history = check.generate.fill value(248044) : tensor<2xi32>
+  %rows = check.generate.fill value(0) : tensor<5x16xi32>
+  %count = check.literal value(5) : index
+  kernel.launch @qwen4_ple_hash[%count](%tokens, %history, %rows, %count) : [index](tensor<5xi32>, tensor<2xi32>, tensor<5x16xi32>, index)
+  check.expect.bitwise actual(%rows) expected(%expected) : tensor<5x16xi32>
+  check.return
+}
+
+check.case public @ple_hash_tail_guard {
+  %tokens = check.file.read.npy path("fixtures/ple_tokens.npy") : tensor<4xi32>
+  %history = check.generate.fill value(248044) : tensor<2xi32>
+  %rows_backing = check.generate.fill value(-17) : tensor<5x16xi32>
+  %rows = check.tensor.view %rows_backing offset(0) : tensor<5x16xi32> -> tensor<4x16xi32>
+  %guard = check.tensor.view %rows_backing offset(256) : tensor<5x16xi32> -> tensor<1x16xi32>
+  %count = check.literal value(4) : index
+  kernel.launch @qwen4_ple_hash[%count](%tokens, %history, %rows, %count) : [index](tensor<4xi32>, tensor<2xi32>, tensor<4x16xi32>, index)
+  %expected_guard = check.generate.fill value(-17) : tensor<1x16xi32>
+  check.expect.bitwise actual(%guard) expected(%expected_guard) : tensor<1x16xi32>
+  check.return
+}
+
+check.case public @ple_layouts {
+  %tokens = check.literal value(8) : index
+  %total, %header, %directory, %payload, %mapping = func.call pure @qwen_sparse.ple.cache_layout(%tokens) : (index) -> (offset, offset, offset, offset, offset)
+  %e_total = check.literal value(34767616) : offset
+  %e_header = check.literal value(131072) : offset
+  %e_directory = check.literal value(131328) : offset
+  %e_payload = check.literal value(1179904) : offset
+  %e_mapping = check.literal value(34767104) : offset
+  check.expect.bitwise actual(%total) expected(%e_total) : offset
+  check.expect.bitwise actual(%header) expected(%e_header) : offset
+  check.expect.bitwise actual(%directory) expected(%e_directory) : offset
+  check.expect.bitwise actual(%payload) expected(%e_payload) : offset
+  check.expect.bitwise actual(%mapping) expected(%e_mapping) : offset
+  %rtotal, %records = func.call pure @qwen_sparse.ple.request_layout(%tokens) : (index) -> (offset, offset)
+  %e_rtotal = check.literal value(8256) : offset
+  %e_records = check.literal value(64) : offset
+  check.expect.bitwise actual(%rtotal) expected(%e_rtotal) : offset
+  check.expect.bitwise actual(%records) expected(%e_records) : offset
+  check.return
+}

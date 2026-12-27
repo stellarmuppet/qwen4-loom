@@ -1,0 +1,36 @@
+// Expert storage geometry and cache extent checks (native FP8, 40 layers,
+// 256 experts, 1,048,832-byte records).
+
+func.decl pure @qwen4_expert_extent() -> (offset)
+func.decl pure @qwen4_cache_extent(%host: index, %retained: index) -> (index, offset, offset, offset, offset)
+func.decl pure @qwen4_overflow_bytes(%tokens: index, %retained: index) -> (offset)
+func.decl @qwen_sparse.layers() -> (index, index)
+
+check.case public @expert_extent_and_cache {
+  %extent = func.call pure @qwen4_expert_extent() : () -> (offset)
+  %expected_extent = check.literal value(1048832) : offset
+  check.expect.bitwise actual(%extent) expected(%expected_extent) : offset
+  %host = check.literal value(40) : index
+  %retained = check.literal value(200) : index
+  %layers, %stride, %directories, %bank, %total = func.call pure @qwen4_cache_extent(%host, %retained) : (index, index) -> (index, offset, offset, offset, offset)
+  %e_layers = check.literal value(40) : index
+  %e_stride = check.literal value(2304) : offset
+  %e_dirs = check.literal value(92160) : offset
+  %e_bank = check.literal value(8390656000) : offset
+  %e_total = check.literal value(25172060160) : offset
+  check.expect.bitwise actual(%layers) expected(%e_layers) : index
+  check.expect.bitwise actual(%stride) expected(%e_stride) : offset
+  check.expect.bitwise actual(%directories) expected(%e_dirs) : offset
+  check.expect.bitwise actual(%bank) expected(%e_bank) : offset
+  check.expect.bitwise actual(%total) expected(%e_total) : offset
+  %tokens = check.literal value(384) : index
+  %overflow = func.call pure @qwen4_overflow_bytes(%tokens, %retained) : (index, index) -> (offset)
+  %e_overflow = check.literal value(58734592) : offset
+  check.expect.bitwise actual(%overflow) expected(%e_overflow) : offset
+  %l, %g = func.call @qwen_sparse.layers() : () -> (index, index)
+  %e_l = check.literal value(40) : index
+  %e_g = check.literal value(10) : index
+  check.expect.bitwise actual(%l) expected(%e_l) : index
+  check.expect.bitwise actual(%g) expected(%e_g) : index
+  check.return
+}

@@ -144,6 +144,46 @@ struct QwenCacheExtent {
   Offset total_bytes;
 };
 
+struct QwenExpertBounds {
+  Index quota;
+  Index slots;
+};
+
+struct QwenExpertRecords {
+  bool grouped;
+  Index rows;
+};
+
+struct QwenExpertStrides {
+  Offset gate_bytes;
+  Offset down_bytes;
+};
+
+struct QwenExpertPlacement {
+  Index host;
+  Index first;
+  Index retained;
+};
+
+struct QwenExpertStorage {
+  Index host_layers;
+  Offset total_bytes;
+  Offset directory_bytes;
+};
+
+struct PleCacheLayout {
+  Offset total;
+  Offset header;
+  Offset directory;
+  Offset payload;
+  Offset mapping;
+};
+
+struct PleRequestLayout {
+  Offset total;
+  Offset records;
+};
+
 // --- Template families ---------------------------------------------------
 
 [[loom::pure]]
@@ -162,6 +202,26 @@ LOOM_TEMPLATE_DECL("qwen_sparse.experts") QwenExperts qwen_experts();
 LOOM_TEMPLATE_DECL("qwen_sparse.ple.row") QwenPleRow qwen_ple_row();
 
 [[loom::pure]]
+LOOM_TEMPLATE_DECL("qwen_sparse.expert.bounds") QwenExpertBounds
+qwen_expert_bounds();
+
+[[loom::pure]]
+LOOM_TEMPLATE_DECL("qwen_sparse.expert.records") QwenExpertRecords
+qwen_expert_records(Index tokens, Index verification);
+
+[[loom::pure]]
+LOOM_TEMPLATE_DECL("qwen_sparse.expert.strides") QwenExpertStrides
+qwen_expert_strides(Index gate_bytes, Index down_bytes);
+
+[[loom::pure]]
+LOOM_TEMPLATE_DECL("qwen_sparse.expert.placement") QwenExpertPlacement
+qwen_expert_placement();
+
+[[loom::pure]]
+LOOM_TEMPLATE_DECL("qwen_sparse.expert_storage") QwenExpertStorage
+qwen_expert_storage(Index tokens);
+
+[[loom::pure]]
 [[loom::symbol("qwen4_expert_extent")]] Offset qwen_expert_extent();
 
 [[loom::pure]]
@@ -169,6 +229,9 @@ LOOM_TEMPLATE_DECL("qwen_sparse.ple.row") QwenPleRow qwen_ple_row();
 qwen_expert_layout(Index layer);
 
 [[loom::pure]]
+[[loom::symbol("qwen4_overflow_bytes")]] Offset
+qwen_overflow_bytes(Index tokens, Index retained);
+
 [[loom::symbol("qwen_sparse.layers")]] QwenLayers qwen_layers();
 
 // --- Expert storage extent -------------------------------------------------

@@ -559,6 +559,44 @@ device/pool, compile/unit/sanitizer/smoke/boundary/bench numbers and caveats;
 GPU 1 `amdgpu://1` single-card under `tools/gpu-lock`, 204 W cap; CPU
 `--device=task --pool_backing=fixed`.)
 
+### 2026-12-27 — `sw-3g9.2` progress (partial; bead remains open)
+
+Implemented and checked on CPU (`--device=task`):
+
+- `program/model/expert_storage.cxx`: completed native expert geometry and
+  providers (`qwen4_expert_extent` = 1,048,832 B; `qwen4_expert_layout` native
+  format 0; `qwen4_cache_extent`; `qwen4_overflow_bytes`; template families
+  `qwen_sparse.expert.{bounds,records,strides,placement,storage}` with
+  `host_layers=40`, `retained=200`, record rows 64). Verified:
+  `test/loom/model_storage_test.loom` — extent 1,048,832; cache extent for
+  host=40/retained=200: layers 40, directory stride 2,304, directories 92,160,
+  bank 8,390,656,000, total 25,172,060,160; overflow bytes at 384 tokens =
+  58,734,592; layers/groups 40/10.
+- `program/model/ple.cxx`: portable PLE n-gram hash kernel
+  (`qwen4_ple_hash`, history update, EOS reset, token fields) and the
+  file-window layout helpers (`qwen_sparse.ple.cache_layout`,
+  `qwen_sparse.ple.request_layout`). Verified against
+  `tools/qwen4_oracle.py` fixtures:
+  `python3 test/run_loom_unit.py --device=task` -> 4/4 cases pass
+  (`ple_hash_sequence_and_history`, `ple_hash_eos_reset`,
+  `ple_hash_tail_guard`, `ple_layouts`); same on
+  `--device=task --target=x86:scalar`. Cache layout for 8 tokens =
+  34,767,616 B (header 131,072, directory 131,328, payload 1,179,904,
+  mapping 34,767,104); request layout = 8,256 B / records offset 64.
+- `--sanitizer=access` on the `task` device fails in the HAL runtime before the
+  tests run (`UNIMPLEMENTED; HAL backend does not support requested runtime
+  feature flags 0x3; creating device 'task'`); access-sanitized runs of the GPU
+  kernel suites are deferred to `sw-3g9.5` under `tools/gpu-lock`.
+
+Still open for `sw-3g9.2`: `prepare.host_parameter` bank binding and
+`weights.loom` gather policy, per-layer MRU GPU expert cache route/fill/commit
+kernels + spill bank (adapted from qwen3-coder-next motifs), native E4M3FN
+block-scaled expert gate/up/down math (F32 scales, BF16 input, no activation
+quantization), PLE `source_scope`/`parameters.file`/`read_indirect` shard
+reads + row reserve/publish/lookup kernels and their GPU guard/tail tests.
+No `.loom` implementation programs were added; `weights.loom` will be added
+only for the parameter-policy loader per the guide.
+
 ### 2026-12-27 — foundation (`sw-3g9.1`)
 
 - Contract pinned from `bf16_config.json`, FP8/BF16 safetensors headers,
