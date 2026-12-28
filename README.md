@@ -58,11 +58,14 @@ Implemented:
   tokenization), streaming output controls, canonical transcript/checkpoint
   completion, sampling request policy, `/v1/chat/completions` and
   `/v1/completions` served through the portable `model.json` card.
-- **Card/presets**: `Qwen/Qwen4-35B-A3B`, variant `fp8-paged` with presets
-  `paged-chat` (rows 8, ctx 8192, prefill 384, max_tokens 2048) and
-  `paged-chat-longctx` (rows 2, ctx 200000, prefill 8192); variant
-  `fp8-paged-dflash2` with preset `fp8-paged-dflash2` (rows 8, ctx 8192,
-  prefill 384, `draft_depth=7`, confidence 16%, leading tokens 65,536).
+- **Card/presets (production 256K context)**: `Qwen/Qwen4-35B-A3B`, variant
+  `fp8-paged` with presets `paged-chat` (rows 8, ctx 262144, prefill 384,
+  max_tokens 32768) and `paged-chat-longctx` (rows 2, ctx 262144, prefill 8192,
+  max_tokens 262144); variant `fp8-paged-dflash2` with preset
+  `fp8-paged-dflash2` (rows 8, ctx 262144, prefill 384, `draft_depth=7`,
+  confidence 16%, leading tokens 65,536, max_tokens 32768). The 8K/200K
+  presets and small output defaults were bring-up artifacts; 256K is the
+  production context window for this model.
 
 Not in the core port: media-hub UI integration (`sw-3g9.8`) and the vision
 projector (`mmproj-*` is not part of the package lock).

@@ -99,6 +99,20 @@ Precision finding (do not guess / do not requantize):
   tokenizer `text` = `tokenizer.json` (`@checkpoint/tokenizer-compat/tokenizer.json`,
   `format: huggingface-json`).
 
+## Production context update (2026-12-27, model owner direction)
+
+The preview-card 8,192-token context and 2,048-token default output limits
+were bring-up artifacts. As owner, the production card now pins **262,144
+tokens (256K)** on `paged-chat`, `paged-chat-longctx` (long-prefill/long-output
+variant), and `fp8-paged-dflash2`, with default output limits raised to
+`32,768` (`262,144` on longctx). QSA/paging predicates and config ranges
+admit positions 0..262,143 and context capacity 262,144. Device pool admission
+remains elastic: each request's prompt/output/context backs fewer pages on
+demand within the 44 GiB GPU 1 pool; the persistent service stack needs
+revalidation after card reload (see README/status). This model is owned for
+Gabby integration; further production tuning (prefill capacity, cache/context
+budgets) is tracked in workspace Gabby design.
+
 ## Architecture
 
 From `bf16_config.json` `text_config` and `modeling_qwen4_moe.py`:
@@ -135,8 +149,11 @@ From `bf16_config.json` `text_config` and `modeling_qwen4_moe.py`:
   feature taps from the target every 4th hidden stream). DFlash2 speculative
   decoding is implemented (`sw-3g9.6`); the vision encoder
   (`model.visual.*`, 27 blocks, hidden 1152) is deferred.
-- **Context**: native `max_position_embeddings=1,048,576`; preview presets pin
-  `8,192` (default) and `200,000` (long-context).
+- **Context**: native `max_position_embeddings=1,048,576`; production presets
+  pin `262,144` (256K) for all presets (the preview 8,192/200,000 values were
+  bring-up artifacts). Source config bounds (`flash_next.context_capacity`,
+  `qwen38.attention.cache_capacity`, QSA selection/paging predicates) already
+  admit 262,144 positions with inclusive ranges.
 
 ## Numerical contract
 
@@ -455,10 +472,10 @@ weight-policy loader as in qwen3-coder-next). See `sw-3g9.2`–`.5`.
   `@fp8` (model shards), optional `@draft` (DFlash2 sidecar; implemented in
   `sw-3g9.6`), services `chat` (`text` v2 + `sampling`), variants `fp8-paged`
   (and long-context preset) and `fp8-paged-dflash2`, presets `paged-chat`
-  (rows 8, ctx 8192, prefill 384, max_tokens 2048, max_sessions 8),
-  `paged-chat-longctx` (rows 2, ctx 200000, prefill 8192, max_tokens 200000,
-  max_sessions 2), and `fp8-paged-dflash2` (rows 8, ctx 8192, prefill 384,
-  `draft_depth=7`, max_tokens 2048). Default variant config:
+  (rows 8, ctx 262144, prefill 384, max_tokens 32768, max_sessions 8),
+  `paged-chat-longctx` (rows 2, ctx 262144, prefill 8192, max_tokens 262144,
+  max_sessions 2), and `fp8-paged-dflash2` (rows 8, ctx 262144, prefill 384,
+  `draft_depth=7`, max_tokens 32768, max_sessions 8). Default variant config:
   `qwen4.experts.host_layers = 40`, `qwen4.experts.retained = 200` (same as
   preview; validate pool fit on 48 GiB GPU 1 + 128 GiB host, adjust with
   measurements if needed).
